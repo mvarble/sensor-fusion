@@ -1,0 +1,241 @@
+---
+title: Localizing in a map
+summary: Registering scans to a prior map as a measurement of pose. What the registration's information claims, the directions it cannot see, fusing it with odometry, and finding the car when nothing is known.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Spectrum from './Spectrum.svelte';
+	import MonteCarlo from './MonteCarlo.svelte';
+	import spectrum from '$data/localization/spectrum.json';
+	import monteCarlo from '$data/localization/monte-carlo.json';
+	import * as measurement from './statements/lz-measurement.md';
+	import * as remapDef from './statements/lz-remap.md';
+	import * as filterDef from './statements/lz-filter.md';
+	import * as mclDef from './statements/lz-mcl.md';
+
+	// The numbers the prose quotes, from the same runs as the figures.
+	const mm = (v) => (1000 * v).toFixed(0);
+	const cm = (v) => (100 * Math.abs(v)).toFixed(0);
+	const tunnel = spectrum.tunnel;
+	const street = spectrum.street;
+	const spread = (k) => {
+		const p = monteCarlo.steps[k].particles;
+		const mean = [0, 1].map((i) => p.reduce((a, q) => a + q[i], 0) / p.length);
+		const sd = Math.sqrt(p.reduce((a, q) => a + (q[0] - mean[0]) ** 2 + (q[1] - mean[1]) ** 2, 0) / p.length);
+		const t = monteCarlo.steps[k].truth;
+		return { sd: sd.toFixed(2), error: Math.hypot(mean[0] - t[0], mean[1] - t[1]).toFixed(2) };
+	};
+	const superscript = (n) => String(n).replace(/-/g, '⁻').replace(/\d/g, (d) => '⁰¹²³⁴⁵⁶⁷⁸⁹'[d]);
+	const scientific = (v) => {
+		const e = Math.floor(Math.log10(v));
+		return `${(v / 10 ** e).toFixed(0)} × 10${superscript(e)}`;
+	};
+	const stats = {
+		tunnelRatio: scientific(tunnel.eigenvalues[0]),
+		streetRatio: street.eigenvalues[0].toFixed(2),
+		tunnelClaim: mm(tunnel.claimed[0]),
+		ends: tunnel.ends.map(cm),
+		starts: tunnel.starts.map(cm),
+		two: spread(2),
+		eight: spread(8),
+	};
+</script>
+
+Odometry, the subject of [](chap:lidar-odometry), drifts.
+A car that must stay in its lane for hours needs a reference that does not drift, and the one that most automated driving systems use is a *prior map*: a point cloud, or a representation derived from one, built in advance from surveys of the roads and tied to a global frame.
+Localizing in the map is registration again, a scan against the map instead of against recent scans.
+What is new is what is done with the result.
+
+Localization uses the registration as a *measurement* of the pose, to be fused with odometry and other sensors.
+A measurement is only as useful as the uncertainty attached to it, and this chapter is mostly about that uncertainty: what the registration claims, when the claim is wrong, and what to do about the directions in which the geometry says nothing.
+The last section treats the opposite situation, in which nothing at all is known about the pose and the car must find itself in the map.
+
+The code is in `fusion/localization.py`.
+The experiments use two prior maps: the street of the previous chapters, and a straight tunnel with nothing in it but its walls.
+Each map is a survey, scans taken every three metres along a weaving path at known poses, merged and thinned.
+
+```python
+{/code/examples/localization.py#maps}
+```
+
+The survey poses are deliberately offset from the poses that are later localized.
+A query scan taken from exactly the pose of a survey scan samples the surfaces at the same points, and the two ring patterns then register to each other far better than the surfaces do, which is the bias of [](chap:registration) in reverse: the experiment would measure the sampling, not the geometry.
+
+# Registration as a measurement
+
+What does a registration against the map say about the pose?
+The Gauss–Newton method minimises a sum of squared residuals, and the Laplace approximation reads its Gauss–Newton matrix at the minimum as the information of a Gaussian approximation of the posterior (*State Estimation*, §11.5).
+
+<Statement {...measurement} />
+
+```python
+{fusion/localization.py#information}
+```
+
+The claimed information is a sum over correspondences, each adding $a_i a_i^\T / \sigma^2$ with the Plücker vectors $a_i$ of [%full](statement:rg-plucker).
+So the claim is proportional to the number of points, and with a few thousand points and a centimetre of range noise, it is typically a fraction of a millimetre.
+No registration in the field is that accurate.
+The claim rests on the residuals being independent, with the noise of the range measurement as their only source.
+In practice the residuals of neighbouring points are strongly correlated, because they share the map's own errors, the error of the estimated normal, the calibration of the lidar and the imperfection of the deskewing.
+The information of $n$ correlated residuals grows far more slowly than $n$.
+The claimed covariance is therefore scaled up before it is used, by a factor found empirically, or replaced by a better estimate; Censi derives a closed form for the covariance of ICP that accounts for the sensitivity of the minimiser to the noise of the measurements [](cite:censi2007).
+
+The scaling is a nuisance, but it preserves the shape of the claim.
+The shape, the directions in which the claim is strong and weak, is where the claim can fail badly.
+
+# Degenerate directions
+
+Which directions does the map not constrain?
+[%full](statement:rg-plucker) gave the answer in principle: an increment $(\rho, \theta)$ is invisible when it moves every point of the scan within its own plane.
+In a tunnel with straight walls, the translation along the tunnel is such an increment.
+The information should then be singular, and a test for degeneracy should only need to look at its eigenvalues.
+
+## Comparing translations with rotations
+
+The eigenvalues of $H$ cannot be compared as they stand.
+A translation is measured in metres and a rotation in radians, and the rotational block of $H$ carries the squared lever arms of the points, so its eigenvalues are hundreds of times larger than the translational ones merely because the points are tens of metres away.
+A threshold on the raw eigenvalues flags every translation as degenerate, or none.
+The remedy is to choose a length $L$, the lever arm at which a rotation is to be compared with a translation, and to measure a rotation by the displacement $L \theta$ it causes.
+
+<Statement {...remapDef} />
+
+```python
+{fusion/localization.py#degeneracy}
+```
+
+With $L = 10$ m, the smallest eigenvalue of the scaled information on the street is {stats.streetRatio} of the largest, and in the tunnel it is {stats.tunnelRatio}, with its eigenvector a pure translation along the tunnel.
+
+```python
+{/code/examples/localization.py#spectrum}
+```
+
+<Spectrum>
+
+The eigenvalues of the scaled information at one pose on the street and one in the tunnel, relative to the largest.
+On the street the weakest direction is four orders of magnitude better determined than along the tunnel.
+
+</Spectrum>
+
+## What the information claims in a degenerate direction
+
+The tunnel's smallest eigenvalue is small but not zero.
+Translated into a standard deviation, the registration claims to know the position along the tunnel to {stats.tunnelClaim} mm.
+Started {stats.starts[0]}, {stats.starts[1]} and {stats.starts[2]} cm from the true pose along the tunnel, it ends {stats.ends[0]}, {stats.ends[1]} and {stats.ends[2]} cm from it.
+It does not know the position at all.
+
+Where does the information come from?
+From the normals.
+The normal of a point on a wall is estimated from its neighbours, and where a wall meets the floor or the roof, or where the samples are sparse, the estimate tilts a little toward the tunnel's axis.
+Each tilted normal measures a little of the translation along the tunnel, and thousands of them add up to a confident claim about a quantity that the geometry does not determine.
+The "information" is noise in the normals, not information about the pose.
+This is the most dangerous failure of map-based localization, because the registration converges, its residuals are small, and its covariance is small.
+Nothing in its output says that it is wrong.
+
+Two defences follow.
+The first is the test of [%full](statement:lz-remap): look at the eigenvalues of the scaled information, and treat a direction below a threshold as unmeasured, whatever its covariance claims.
+The second is solution remapping [](cite:zhang2016).
+Inside the Gauss–Newton iterations, each step is projected onto the well-determined directions, so that the registration leaves the pose where its initial guess put it in the degenerate directions instead of letting the noise in the normals move it.
+The initial guess, from the odometry or the previous estimate, is then the estimate in those directions, which is the right answer: with nothing to measure, keep the prediction.
+
+The threshold is an engineering choice, tied to the scaling $L$ and to the inflation of the covariance, and it is usually set by looking at spectra like the one above in known good and known degenerate places.
+A tunnel is the extreme case.
+A highway between two noise barriers, a bridge, an open field and a car park are milder ones, and they are common.
+
+# Fusing with odometry
+
+How is a registration combined with the odometry?
+Both are about the same pose, and the companion volume's filter on a Lie group applies (*State Estimation*, §19.3).
+The filter here is its simplest form: a pose with a right error, predicted by composing with the odometry's increments and updated by registered poses.
+
+<Statement {...filterDef} />
+
+The prediction transports the covariance by the adjoint of the inverse increment, because an error on the right of $\hat X$ becomes, after the increment, the error $U^\inv \Exp(\bfe) U = \Exp(\Ad_{U^\inv} \bfe)$ on the right of $\hat X U$.
+The update treats the innovation $Z \ominus \hat X$ as a linear measurement of the error, which it is to first order.
+
+```python
+{fusion/localization.py#adjoint}
+```
+
+```python
+{fusion/localization.py#pose-filter}
+```
+
+The update is written with the covariance $R$ of the registration, which requires a nonsingular information.
+In a degenerate direction, $R$ does not exist, and forming it from a nearly singular $H$ produces a huge number that is the inverse of noise.
+The safe form of the update is the information form,
+
+$$
+	P^{+ \inv} = P^\inv + H , \qquad \hat X^+ = \hat X \oplus P^+ H \, y ,
+$$
+
+which needs no inverse of $H$ and in which a direction with no information adds nothing (*State Estimation*, §8.3).
+Together with the degeneracy test, which zeroes the spurious information before it is added, this is the update that should be used, and the covariance form above is correct only when $H$ is well conditioned in every direction.
+
+The filter also gives the means to notice a registration that has gone wrong in a direction it does measure.
+The innovation $y$ has covariance $P + R$, and its normalised squared size $y^\T (P + R)^\inv y$ follows a $\chi^2_6$ law when everything is as modelled (*State Estimation*, §13.2).
+A registration whose innovation fails that test is rejected rather than fused.
+The test protects the filter from a registration that converged to a wrong local minimum.
+It cannot protect it from a registration in a degenerate direction, whose innovation is as small as its claim, and that is why the degeneracy test must come first.
+
+# Finding the car
+
+Everything so far assumed a good initial guess, within the basin of the registration.
+What if there is none?
+After a restart in an underground car park, or when the localization has been lost and its estimate can no longer be trusted, the car must find its pose in the map from scratch.
+This is *global localization*.
+Its posterior is not Gaussian: at first it is spread over the whole map, and while the car has seen little, it has a mode at every place that looks like where the car is.
+
+The particle filter represents such a posterior directly, and applied to localization it is *Monte Carlo localization* [](cite:dellaert1999).
+
+<Statement {...mclDef} />
+
+The likelihood field is computed once for the map, on a grid, so that scoring a particle costs a lookup per beam [§6.4](cite:thrun2005).
+It is not the likelihood of a physical model of the beam.
+A beam's endpoint is scored by its distance to the nearest mapped point, regardless of what lies between the sensor and the endpoint, and the uniform component absorbs the beams that hit a car or a pedestrian.
+The model is crude, smooth, and cheap, which is what a filter scoring thousands of hypotheses needs.
+
+```python
+{fusion/localization.py#likelihood-field}
+```
+
+```python
+{fusion/localization.py#mcl}
+```
+
+The experiment uses a single horizontal beam of the lidar, 90 directions per scan, and a horizontal slice of the street's map.
+Three thousand particles start spread uniformly over the road, with arbitrary headings, and the car drives two metres between scans.
+
+<MonteCarlo>
+
+Monte Carlo localization on the street.
+At step 0 the particles cover the road.
+One scan eliminates most of them, and after two the survivors are clustered near the car.
+Step through to see the cluster follow the car.
+
+</MonteCarlo>
+
+The filter collapses very quickly, and the collapse shows the weakness of the likelihood.
+After two steps the particles spread over {stats.two.sd} m around a point {stats.two.error} m from the car: the filter is confident, and its confidence is not justified by its error.
+By step 8 the spread is {stats.eight.sd} m and the error {stats.eight.error} m, and the two agree again.
+The cause is the product over beams in [%full](statement:lz-mcl), which treats the 90 beams as independent.
+They are not: neighbouring beams hit the same wall, and an error in the map or in the pose moves them together.
+The product is then far too peaked, and one resampling discards every hypothesis that is not nearly perfect, including, occasionally, the right one.
+The standard remedies all temper the likelihood: raise it to a power less than one, use fewer beams, or use a larger $\sigma$ than the range noise would suggest.
+They are the particle filter's version of inflating the covariance of the registration, and for the same reason.
+
+Once the particles have converged, the particle filter has done its job, and the localization hands over to the registration and the Gaussian filter of the previous section, started from the particles' mean.
+The particle filter is kept in reserve, because the same machinery detects when localization has been lost: a run of scans whose likelihood under the current estimate is poor.
+
+# Summary
+
+- Map-based localization registers each scan to a prior map and uses the result as a measurement of the pose, with the Gauss–Newton matrix of the registration as its claimed information.
+- The claim assumes independent residuals and is far too confident in practice.
+  It is inflated before use, or replaced by an estimate that accounts for the sensitivity of the registration to its data.
+- The directions that the geometry does not constrain are found from the eigenvalues of the information, after rotations are scaled by a length so that they can be compared with translations.
+- In a degenerate direction the information is not zero but the accumulated noise of the estimated normals, and it claims a precision the registration does not have.
+  Degenerate directions must be detected and zeroed, or the registration's steps projected off them, so that the prediction stands where nothing is measured.
+- A pose filter with a right error fuses odometry and registration.
+  Its update belongs in information form, which needs no inverse of a singular information, and its innovations test the registrations it accepts.
+- Monte Carlo localization finds the car when nothing is known, with a likelihood field as its measurement model.
+  Its likelihood must be tempered, because the beams of a scan are not independent.

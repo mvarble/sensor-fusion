@@ -3,7 +3,7 @@ title: Sensor Fusion
 subtitle: Localization, tracking and calibration for autonomous vehicles, with the code that runs them
 parts:
     - title: Registration and localization
-      chapters: [registration, lidar-odometry]
+      chapters: [registration, lidar-odometry, localization]
 ---
 
 A vehicle that drives itself has to answer three questions many times a second.

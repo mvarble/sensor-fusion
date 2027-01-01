@@ -160,3 +160,25 @@ def sweeps(scene, pose_at, count, lidar=None, rng=None):
         points, times = lidar.scan(scene, pose_at, t0, rng)
         yield points, times, t0
 # ANCHOR_END: drive
+
+
+def tunnel(length=200.0, half_width=6.0, height=6.0):
+    """A straight tunnel along x: two walls and a roof, and nothing else."""
+    lo, hi = -length / 2, length / 2
+    return Scene(
+        boxes=[
+            ((lo, half_width, 0.0), (hi, half_width + 1.0, height)),
+            ((lo, -half_width - 1.0, 0.0), (hi, -half_width, height)),
+            ((lo, -half_width - 1.0, height), (hi, half_width + 1.0, height + 1.0)),
+        ]
+    )
+
+
+def survey(scene, poses, lidar=None, voxel=0.2, rng=None):
+    """A prior map: scans taken at known ``poses``, in the world frame,
+    reduced to one point per cube of side ``voxel``."""
+    from .registration import voxel_downsample
+
+    rng = np.random.default_rng(7) if rng is None else rng
+    world = [transform(x, scan_static(scene, x, lidar, rng)) for x in poses]
+    return voxel_downsample(np.vstack(world), voxel)
