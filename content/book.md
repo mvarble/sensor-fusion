@@ -5,7 +5,7 @@ parts:
     - title: Registration and localization
       chapters: [registration, lidar-odometry, localization]
     - title: Tracking
-      chapters: [motion-models]
+      chapters: [motion-models, data-association]
 ---
 
 A vehicle that drives itself has to answer three questions many times a second.

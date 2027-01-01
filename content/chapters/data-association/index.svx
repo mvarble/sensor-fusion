@@ -1,0 +1,212 @@
+---
+title: Data association
+summary: Deciding which detection belongs to which track. Gating, global nearest neighbour assignment, joint probabilistic data association, why the identities of tracks are swapped, and how tracks are born and die.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Swaps from './Swaps.svelte';
+	import swaps from '$data/association/swaps.json';
+	import * as gateDef from './statements/da-gate.md';
+	import * as gnnDef from './statements/da-gnn.md';
+	import * as reduction from './statements/da-reduction.md';
+	import * as jpdaDef from './statements/da-jpda.md';
+
+	// The numbers the prose quotes, by crossing angle: 2, 5, 10, 20 and 40 degrees.
+	const pct = (v) => Math.round(100 * v);
+	const at = (name, k) => pct(swaps[name][k]);
+	const gap = (name, k) => swaps.separation[name][k].toFixed(1);
+	const stats = {
+		gnn10: at('GNN', 2),
+		gnn20: at('GNN', 3),
+		gnn2: at('GNN', 0),
+		jpda10: at('JPDA', 2),
+		rate5: at('GNN with range rate', 1),
+		gnn5: at('GNN', 1),
+		rate2: at('GNN with range rate', 0),
+		jpdaGap: gap('JPDA', 0),
+		trueGap: gap('truth', 0),
+	};
+</script>
+
+The previous chapter tracked one target whose detections were known to be its own.
+On a road there are many targets, and a detection does not say which of them it came from.
+Some detections come from nothing the tracker cares about: a reflection, a sign, a patch of spray.
+Some targets are not detected at all in a given scan.
+Before any filter can be updated, each detection has to be attributed to a track, to a new target, or to clutter.
+This is *data association*, and it is where most of the failures of a tracking system begin.
+
+This chapter treats the association step for targets whose tracks already exist, and then the birth and death of tracks.
+Its central example is the failure that every tracking engineer is asked about: two targets pass close to each other, and afterwards their tracks have exchanged identities.
+
+The code is in `fusion/association.py`.
+
+# Gating
+
+Which detections could a track plausibly have produced?
+A track predicts where its target's next detection will fall, with a covariance, and a detection far outside that prediction is not worth considering.
+The *gate* makes "far" precise in the metric that the prediction defines.
+
+<Statement {...gateDef} />
+
+If the model is right, the squared Mahalanobis distance of the true detection follows a $\chi^2_d$ law (*State Estimation*, §8.4), so the gate size is a quantile.
+For two-dimensional positions, $\gamma = 13.8$ keeps the true detection with probability $0.999$.
+Gating is a filter, not a decision.
+Its purpose is to make the later decisions cheap, by ruling out most pairs, and to make them safer, by never updating a track with a detection that its own model says is nearly impossible.
+
+For each track and each detection, the code computes the innovation, its covariance and its squared Mahalanobis distance.
+The measurement function may be nonlinear, as for a radar's range rate below, and its Jacobian is then computed numerically.
+The cost of a pairing is its negative log-likelihood up to a constant, the squared distance plus $\log\det(2 \pi S)$, and a pairing outside the gate costs infinity.
+
+```python
+{fusion/association.py#gate}
+```
+
+The determinant matters.
+Without it, a track with a large innovation covariance, one that is uncertain or has not been updated for a while, finds every detection close in its own metric and competes for detections it has little claim to.
+The likelihood penalises it for being spread out.
+
+# Global nearest neighbour
+
+Once the costs are known, how are the pairings chosen?
+The simplest rule gives each track its nearest detection.
+It fails as soon as two tracks have the same nearest detection, and it can give a track a detection that another track needs more.
+The rule that does not fail in this way chooses all the pairings at once.
+
+<Statement {...gnnDef} />
+
+The cost $c_0$ of leaving a track without a detection encodes how likely a miss is, against how likely a poor pairing is.
+A pairing whose cost exceeds $c_0$ is never made, so $c_0$ plays the role of a second, softer gate.
+The problem is a *linear assignment problem* once the option of not assigning is made into assignable objects.
+
+<Statement {...reduction} />
+
+<Proof>
+
+In a permutation of finite cost, a track's row $t$ goes either to a detection column $j$, at cost $c_{tj}$, or to its own dummy column, at cost $c_0$.
+The row of detection $j$ in the lower block goes either to column $j$, at no cost, or to a dummy column.
+If $k$ tracks take detections, their $k$ detection columns cannot be taken by the rows of those detections, which must then take dummy columns, and the only dummy columns free are the $k$ left by the assigned tracks.
+The other $m - k$ detection rows take their own columns.
+So the permutations of finite cost are exactly the extensions of partial injections from tracks to detections, each partial injection has at least one extension, and every extension has cost $\sum_t c_{t \pi(t)} + c_0 (n - k)$.
+
+</Proof>
+
+The assignment problem is solved exactly in polynomial time, classically by the Hungarian method [](cite:kuhn1955), and SciPy's solver does it in the code below.
+For the dozens of tracks and detections of a road scene, it costs nothing.
+
+```python
+{fusion/association.py#gnn}
+```
+
+Global nearest neighbour makes a hard decision at every scan and never revisits it.
+That is its strength, because it is simple and fast, and its weakness, because a wrong decision becomes a wrong track.
+
+# Why identities swap
+
+Two cars approach each other's paths at a small angle, pass through the same point at the same moment, and drive apart.
+Both are detected at every scan.
+Afterwards, does each track follow the car it started with?
+
+The experiment sets up exactly this situation: two targets at 10 m/s on straight paths that cross at a chosen angle, detected every tenth of a second with position noise of half a metre, and tracked by constant-velocity filters that start at the true states.
+At the end, the tracks are compared with the targets to see whether their identities were exchanged.
+
+```python
+{/code/examples/association.py#crossing}
+```
+
+```python
+{/code/examples/association.py#run}
+```
+
+<Swaps>
+
+The fraction of a hundred runs in which the two tracks ended on the wrong targets, against the angle between the paths, for global nearest neighbour with position measurements, JPDA with position measurements, and global nearest neighbour with a radar's range rate added.
+Half is what a coin would do.
+
+</Swaps>
+
+With global nearest neighbour and positions alone, the identities are swapped in {stats.gnn10}% of the runs at 10° and in {stats.gnn20}% at 20°.
+Why?
+Near the crossing, both detections fall in both gates, and the costs of the two possible assignments differ by less than the noise.
+The assignment is then decided by the noise, and a wrong one is made in a fraction of the scans near the crossing.
+What could carry each track through the crossing is its velocity: the targets are in the same place but moving in different directions.
+But the velocity of a track is estimated only from the positions, and its uncertainty across the direction of travel is comparable to the difference between the two targets' velocities, $2 v \sin(\theta / 2) \approx v \theta$, when the angle $\theta$ is small.
+A single wrong assignment in the last scans before the targets separate hands each track the other's detections, and the tracks follow the wrong targets out.
+
+The remedy that the physics suggests is to measure the velocity.
+A radar placed to the side of the crossing measures each detection's range rate, which here is nearly the velocity across the road, the very component that distinguishes the two targets.
+With it, the swap rate at 5° falls from {stats.gnn5}% to {stats.rate5}%.
+At 2° the targets' velocities differ by only a third of a metre per second, comparable to the radar's noise, and their identities are lost with or without it: {stats.gnn2}% and {stats.rate2}%.
+At that angle the two targets are, for the sensors, indistinguishable, and no association rule can recover what the measurements do not contain.
+
+This is the general answer to the interview question.
+Identities swap when the measurements near the encounter do not distinguish the targets and the tracker commits to a decision anyway.
+The fixes either add information that distinguishes them, such as range rate, a motion model that carries the velocity through, or appearance features from a camera, or they defer the decision until the information arrives, which is the subject of the next two sections.
+
+# Joint probabilistic data association
+
+If the assignment near the crossing is uncertain, why commit to one?
+Joint probabilistic data association, JPDA, computes the probability of every joint assignment consistent with the gates, and updates each track with all of its gated detections at once, weighted by the probability that each is its own [](cite:fortmann1983).
+
+<Statement {...jpdaDef} />
+
+The joint events must be enumerated, because a detection cannot belong to two tracks, and that constraint couples the tracks.
+For two tracks and two detections there are seven events, and the code enumerates them outright.
+For the clusters of a real scene, the enumeration grows exponentially, and practical implementations enumerate only within clusters of tracks with overlapping gates, or approximate the marginals [](cite:barshalom2001).
+
+```python
+{fusion/association.py#jpda}
+```
+
+The covariance update has a third term that a Kalman update does not.
+The combined innovation averages innovations that disagree, and their spread, weighted by the association probabilities, is added to the covariance: the track becomes less certain because it is unsure which detection was its own.
+
+JPDA swaps fewer identities at moderate angles, {stats.jpda10}% at 10°, because it never commits to a wrong assignment near the crossing.
+At very small angles it fails in a different way.
+When the two targets are close for many scans, each track is updated with a blend of both detections, with nearly equal weights, and both tracks are pulled toward the midpoint.
+The tracks *coalesce*.
+At 2°, where the targets end {stats.trueGap} m apart, the two JPDA tracks end {stats.jpdaGap} m apart: they have merged into one, and which target the merged pair follows afterwards is arbitrary.
+Coalescence is JPDA's characteristic failure, and variants exist to resist it, at the cost of the simplicity that makes JPDA attractive.
+
+# Deferring the decision
+
+Global nearest neighbour decides immediately and irrevocably.
+JPDA never decides, and blends.
+The third option is to decide late.
+
+*Multiple hypothesis tracking*, MHT, keeps several global hypotheses of the assignments over the last few scans, each a complete and consistent set of tracks, with its posterior probability [](cite:reid1979).
+When the targets are close and the assignment is ambiguous, both hypotheses survive.
+When, a few scans later, the targets have separated and one hypothesis explains the new detections much better than the other, the worse one is pruned.
+In the crossing experiment, MHT with a window of a second would see the targets separate and keep the assignment that the later scans confirm.
+
+The cost is combinatorial.
+The number of hypotheses grows exponentially with the window and with the number of ambiguous tracks, and every practical MHT prunes aggressively: it keeps the best few hypotheses, which are found with the same assignment solvers as global nearest neighbour, and merges tracks whose recent histories agree.
+MHT is the method of choice where identity matters and computation allows, and its ideas, deferred decisions and scoring of track histories, appear in simpler trackers too.
+
+# The birth and death of tracks
+
+Where do tracks come from, and when do they end?
+A detection that no track claims is either a new target or clutter, and a single detection cannot tell which.
+The standard treatment is a *tentative* track, started from the unclaimed detection with a large velocity uncertainty, and *confirmed* when it has been associated in at least $M$ of its first $N$ scans, the *$M$-of-$N$ rule*.
+A track that has gone unassociated for a number of consecutive scans, or whose covariance has grown past a limit, is *deleted*.
+
+The parameters trade the latency of confirming a real target against the rate of false tracks, and the rate of false tracks depends on the clutter.
+The probabilistic version of the same logic scores each track by the log-likelihood ratio of *target* against *clutter* for its history of associations and misses, and confirms or deletes it when the score crosses thresholds, a sequential probability ratio test [](cite:barshalom2001).
+On a road, the classification of the perception system also helps: a detection classified as a car with high confidence can be confirmed sooner than an unclassified radar return.
+
+Birth and death matter for identity too.
+A track deleted after a long occlusion and re-born when the target reappears has a new identity, which is a swap by another name.
+Trackers that must keep identities through occlusions keep deleted tracks for a while in a dormant state, and revive them if a new track appears where the dormant one predicts.
+
+# Summary
+
+- Gating discards pairings that a track's own model says are nearly impossible, with a $\chi^2$ quantile as the gate.
+  The cost of a pairing is its negative log-likelihood, including the log-determinant of the innovation covariance.
+- Global nearest neighbour chooses all pairings at once by solving an assignment problem, augmented with dummy rows and columns for missed tracks and unused detections.
+- Identities swap when the measurements near an encounter do not distinguish the targets and the tracker commits to a decision.
+  Measuring what distinguishes them, such as range rate, prevents it, and below a certain angle nothing can.
+- JPDA updates each track with a probability-weighted blend of its gated detections.
+  It avoids wrong hard decisions, but tracks that stay close coalesce.
+- MHT defers decisions over a window of scans and keeps the hypotheses that later scans confirm, at a combinatorial cost controlled by pruning.
+- Tracks are confirmed by $M$-of-$N$ rules or by sequential tests on a track score, and deleted after consecutive misses.
