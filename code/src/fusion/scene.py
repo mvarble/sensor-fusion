@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .lie import transform
+from .lie import exp_so3, pose, transform
 
 
 @dataclass
@@ -102,17 +102,15 @@ class Lidar:
         local = np.stack(
             [np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)], axis=-1
         )
-        points, stamps = [], []
-        for k, t in enumerate(times):
-            x = pose_at(t)
-            rays = local[k] @ x[:3, :3].T
-            origin = np.broadcast_to(x[:3, 3], rays.shape)
-            r = scene.cast(origin, rays, self.max_range)
-            keep = np.isfinite(r)
-            r = r[keep] + self.sigma * rng.standard_normal(keep.sum())
-            points.append(local[k][keep] * r[:, None])
-            stamps.append(np.full(keep.sum(), t))
-        return np.concatenate(points), np.concatenate(stamps)
+        poses = np.stack([pose_at(t) for t in times])  # (steps, 4, 4)
+        rays = np.einsum("sij,sbj->sbi", poses[:, :3, :3], local)
+        origins = np.broadcast_to(poses[:, None, :3, 3], rays.shape)
+        r = scene.cast(origins.reshape(-1, 3), rays.reshape(-1, 3), self.max_range)
+        keep = np.isfinite(r)
+        r = r[keep] + self.sigma * rng.standard_normal(keep.sum())
+        points = local.reshape(-1, 3)[keep] * r[:, None]
+        stamps = np.repeat(times, len(self.elevations))[keep]
+        return points, stamps
 # ANCHOR_END: lidar
 
 
@@ -126,3 +124,39 @@ def scan_static(scene, x, lidar=None, rng=None):
 def to_world(x, points):
     """Points measured at pose ``x``, expressed in the world."""
     return transform(x, points)
+
+
+# ANCHOR: drive
+def lane_change(speed=20.0, ramp=3.0, start=-50.0, offset=3.5, duration=3.0, height=1.8):
+    """A car that pulls away from rest, reaching ``speed`` after ``ramp``
+    seconds at constant acceleration, and changes lane, moving ``offset`` to
+    the left over ``duration`` seconds starting one second in. Returns the
+    sensor's pose as a function of time, heading along the path."""
+
+    def x(t):
+        a = speed / ramp
+        return start + np.where(t < ramp, 0.5 * a * t**2, 0.5 * a * ramp**2 + speed * (t - ramp))
+
+    def y(t):
+        s = np.clip((t - 1.0) / duration, 0.0, 1.0)
+        return offset * (s - np.sin(2 * np.pi * s) / (2 * np.pi))
+
+    def pose_at(t, h=1e-4):
+        dx = (x(t + h) - x(t - h)) / (2 * h)
+        dy = (y(t + h) - y(t - h)) / (2 * h)
+        heading = np.arctan2(dy, max(dx, 1e-6))
+        return pose(exp_so3([0.0, 0.0, heading]), [x(t), y(t), height])
+
+    return pose_at
+
+
+def sweeps(scene, pose_at, count, lidar=None, rng=None):
+    """``count`` consecutive sweeps along ``pose_at``: each a tuple of the
+    points, their times and the time the sweep started."""
+    lidar = Lidar() if lidar is None else lidar
+    rng = np.random.default_rng(3) if rng is None else rng
+    for k in range(count):
+        t0 = k * lidar.period
+        points, times = lidar.scan(scene, pose_at, t0, rng)
+        yield points, times, t0
+# ANCHOR_END: drive

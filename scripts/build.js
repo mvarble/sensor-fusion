@@ -14,7 +14,7 @@ child.on('close', (code) => {
 	const problems = output
 		.split('\n')
 		.filter((line) => !line.includes('│') && !line.includes('output/'))
-		.filter((line) => /^\s*(book|mesearch|katex)[^:]*:/i.test(line) || /KaTeX|ParseError|does not name|names no|not listed|undefined control/i.test(line));
+		.filter((line) => /^\s*(book|mesearch|katex)[^:]*:/i.test(line) || /KaTeX|ParseError|does not name|names no|not listed|undefined control|TypeError|ReferenceError/i.test(line));
 	if (code != 0) process.exit(code ?? 1);
 	if (problems.length) {
 		console.error(`\n${problems.length} problem line(s) reported during the build; failing.`);

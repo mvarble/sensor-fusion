@@ -1,0 +1,307 @@
+---
+title: Lidar odometry and motion distortion
+summary: A lidar scan is measured over a sweep, not at an instant. Deskewing the sweep, the scan-to-map odometry loop, and why the instant that the odometry estimates decides whether the loop is stable.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Distortion from './Distortion.svelte';
+	import Sensitivity from './Sensitivity.svelte';
+	import Drift from './Drift.svelte';
+	import distortion from '$data/odometry/distortion.json';
+	import sensitivity from '$data/odometry/sensitivity.json';
+	import drift from '$data/odometry/drift.json';
+	import * as sweep from './statements/lo-sweep.md';
+	import * as constantTwist from './statements/lo-constant-twist.md';
+	import * as interpolation from './statements/lo-interpolation.md';
+	import * as odometryDef from './statements/lo-odometry.md';
+	import * as stability from './statements/lo-stability.md';
+
+	// The numbers the prose quotes, from the same runs as the figures.
+	const slope = (s) => {
+		const { errors, shifts } = sensitivity[s];
+		const n = errors.length;
+		const mx = errors.reduce((a, b) => a + b) / n;
+		const my = shifts.reduce((a, b) => a + b) / n;
+		let num = 0;
+		let den = 0;
+		errors.forEach((e, i) => {
+			num += (e - mx) * (shifts[i] - my);
+			den += (e - mx) ** 2;
+		});
+		return (-num / den).toFixed(2);
+	};
+	const last = (name) => drift[name].error[drift[name].error.length - 1];
+	const travelled = (name) => drift[name].distance[drift[name].distance.length - 1];
+	const stats = {
+		correction: distortion.largest.toFixed(1),
+		cStart: slope('0.0'),
+		cMiddle: slope('0.5'),
+		middle: last('deskewed to the middle').toFixed(2),
+		raw: last('no deskewing').toFixed(2),
+		distance: Math.round(travelled('deskewed to the middle')),
+		perCent: ((100 * last('deskewed to the middle')) / travelled('deskewed to the middle')).toFixed(1),
+		diverged: Math.round(travelled('deskewed to the start')),
+	};
+</script>
+
+The previous chapter registered scans as if each had been taken from a single pose.
+A spinning lidar does not take its scan at an instant.
+It fires its beams as it turns, and one revolution takes a tenth of a second, during which a car at highway speed covers three metres.
+The points of one revolution are measured from a continuum of poses, and the scan is distorted by the sensor's own motion.
+
+*Lidar odometry* estimates the motion of the vehicle from its lidar alone, by registering each new scan to what came before.
+This chapter builds a lidar odometry around the registration of [](chap:registration), and the distortion is its main subject.
+The distortion has to be removed before registration, which needs the motion.
+The motion is what registration estimates.
+This circularity is usually broken by predicting the motion from the previous estimates, and the chapter shows that the prediction feeds back into the estimate, with a feedback that is stable or unstable depending on an apparently arbitrary choice: the instant within each sweep whose pose is estimated.
+
+The code is in `fusion/odometry.py`.
+The experiments follow a simulated car that pulls away from rest on the street of the previous chapter, accelerating to 20 m/s while it changes lane.
+
+# A scan is not a snapshot
+
+What exactly does a lidar report?
+A spinning lidar carries a column of laser emitters, one per *beam* or *ring*, at fixed elevations.
+It fires the column at each of a fixed set of azimuths as it turns, and for each return it reports a range, from which the driver computes a point in the sensor's frame *at the moment of firing*.
+Most drivers also report a timestamp for each point, or for each packet of firings, from which a timestamp per point follows.
+The natural unit is the *sweep*, one revolution.
+
+<Statement {...sweep} />
+
+Deskewing needs the pose at every firing time, or at least the relative pose $X(t_{\mathrm{ref}})^\inv X(t_k)$.
+How large is the correction?
+Over one sweep at speed $v$, the sensor moves $v T$, which at 20 m/s and $T = 0.1$ s is two metres.
+A point measured at the end of the sweep is misplaced by the whole of that distance relative to a point measured at its start.
+A yaw rate $\omega$ rotates the sensor by $\omega T$, which misplaces a point at range $\varrho$ by about $\varrho \, \omega T$: at a modest $0.3$ rad/s and 50 m, that is one and a half metres.
+These corrections are not small compared with what registration resolves, which is centimetres.
+
+<Distortion>
+
+A single sweep from the car at full speed, seen from above in the sensor's frame at the start of the sweep (the triangle), as the lidar reports it and after deskewing with the true motion.
+The sweep starts straight ahead and turns anticlockwise.
+Measured points are stretched backward along the direction of travel in proportion to their time in the sweep, so the two ends of the sweep, which look straight ahead, disagree by the distance travelled, about {stats.correction} m.
+
+</Distortion>
+
+The most visible artefact is the seam, the direction in which the end of the sweep meets its start.
+An object seen at the start of the sweep and again at its end appears twice, displaced by the motion in between.
+Less visible, but worse for registration, is that every surface is sheared, so no rigid motion aligns the raw scan with a correct map.
+
+The same phenomenon appears in every sensor that scans.
+A rolling-shutter camera exposes its rows one after another, and a radar that sweeps its beam measures its targets at different times.
+The remedy is always the same: know when each measurement was taken, and know the motion in between.
+
+# Deskewing with a constant velocity
+
+Where does the motion within a sweep come from?
+A tenth of a second is short compared with the time over which a car changes its velocity, so the simplest model is that the velocity is constant over the sweep.
+On $\SE(3)$, constant velocity in the body frame means a constant twist.
+
+<Statement {...constantTwist} />
+
+With $s_k \in [-\tfrac{1}{2}, \tfrac{1}{2}]$ for a reference time in the middle of the sweep, or $s_k \in [0, 1]$ for one at its start, the correction for each point is the exponential of a fraction of the twist.
+Points fired at the same instant share a correction, and a sweep has only as many firing instants as azimuth steps, so the code computes one exponential per instant.
+
+```python
+{fusion/odometry.py#deskew}
+```
+
+How good is the constant-velocity model?
+Along any one direction, it interpolates the position linearly between the ends of the sweep, and the error of linear interpolation is bounded by the acceleration.
+
+<Statement {...interpolation} />
+
+<Proof>
+
+For fixed $t \in (0, T)$, the function $g(u) \defeq x(u) - \ell(u) - \kappa \, u (u - T)$, with $\kappa$ chosen so that $g(t) = 0$, vanishes at $0$, $t$ and $T$.
+By Rolle's theorem applied twice, $g''(\xi) = 0$ for some $\xi$, that is $x''(\xi) = 2 \kappa$.
+So $x(t) - \ell(t) = \tfrac{1}{2} x''(\xi) \, t (t - T)$, and the bound follows, the product $t (T - t)$ being largest at $t = T / 2$.
+
+</Proof>
+
+Braking hard at 8 m/s² over a sweep of 0.1 s gives at most $8 \times 0.01 / 8$ m, one centimetre.
+A yaw acceleration of 1 rad/s² gives a heading error of at most $1.25 \times 10^{-3}$ rad, six centimetres at 50 m.
+So within one sweep the *shape* of the motion hardly matters, and constant twist is as good a model as a car needs.
+
+What matters is the *value* of the twist.
+The twist of the current sweep is not known when the sweep arrives.
+There are three ways to get it.
+
+- **From the previous sweeps:** the relative pose between the two previous estimates is a prediction of the current motion.
+  It is free, and it is what pure lidar odometry uses.
+  Its error is the change of velocity over one sweep, about $a T$ for an acceleration $a$, plus the error of the estimates themselves, and the second is the subject of the section after next.
+- **From an inertial sensor:** integrating a gyroscope and an accelerometer over the sweep gives the motion within it directly, with errors of its own.
+  This is the subject of a later chapter on lidar-inertial odometry.
+- **Jointly with the registration:** the poses at the start and the end of the sweep can both be unknowns of the registration, with the deskewing inside the cost.
+  This removes the circularity at the price of a harder problem.
+
+# Scan-to-map odometry
+
+With deskewing in hand, how is a trajectory estimated?
+The simplest odometry registers each scan to the one before it.
+Its errors then accumulate from one pair to the next, and each pair sees only the overlap of two scans.
+Registering each scan instead to a *local map* made of many recent scans gives a denser target, which reduces the sampling bias of [](chap:registration), and it means that each scan is compared with a consensus rather than with one noisy predecessor.
+
+<Statement {...odometryDef} />
+
+The local map here is a set of points in the odometry frame, thinned so that each cube of side one metre holds at most a fixed number of them, and cropped to a radius around the sensor.
+The thinning keeps the density of the map even, and the cropping keeps its size bounded as the car drives.
+Old points are kept in preference to new ones within a cube, which is a choice: it makes the map stable, at the cost of being slow to register a change in the world.
+
+```python
+{fusion/odometry.py#local-map}
+```
+
+Registration is point-to-plane, with normals estimated from the local map at every sweep, exactly as in [](chap:registration).
+
+```python
+{fusion/odometry.py#register}
+```
+
+The loop itself follows [%full](statement:lo-odometry) line by line.
+
+```python
+{fusion/odometry.py#odometry}
+```
+
+## The adaptive correspondence distance
+
+One line of the loop needs a word.
+The correspondence distance of ICP trades robustness against the size of the basin.
+Too small, and a poor prediction leaves the registration without correspondences.
+Too large, and points are paired with the wrong surfaces.
+The right value depends on how good the prediction is, which depends on how the car is driving.
+
+KISS-ICP sets it from the data [](cite:vizzo2023).
+After each registration, the deviation of the result from the prediction is measured as a distance: the norm of the translation plus $2 r_{\max} \sin(\vartheta / 2)$ for a rotation by angle $\vartheta$, where $r_{\max}$ is the maximum range.
+By the triangle inequality this bounds how far the correction moved any point of the scan.
+The correspondence distance is then three times the root-mean-square of the past deviations, over those larger than 0.1 m, so that a long stretch of steady driving does not shrink it too far.
+The code here uses $r_{\max} \vartheta$ for the rotation term, which is the same to first order, and keeps every deviation.
+When the car drives steadily, the predictions are good, and the distance shrinks to a fraction of a metre.
+When it manoeuvres, the distance grows.
+KISS-ICP also weights its residuals with the Geman–McClure loss, scaled by the same statistic, so that even the pairs inside the correspondence distance are discounted smoothly as they grow.
+
+# Which instant to estimate
+
+The pose of a sweep is the pose at its reference time.
+Does it matter which time that is?
+The definitions allow any $t_{\mathrm{ref}} \in [t_0, t_0 + T]$, and the start of the sweep, $t_{\mathrm{ref}} = t_0$, looks like the natural choice, because the sensor's frame at $t_0$ is where the sweep begins.
+In the experiment, odometry that deskews to the start of each sweep diverges within {stats.diverged} m.
+The same odometry deskewing to the middle of each sweep does not.
+
+## The feedback between deskewing and registration
+
+The explanation is a feedback loop.
+Suppose the twist used to deskew a sweep overestimates the motion along the street by $d$.
+A point measured at fraction $s$ of the way through the sweep is then placed $(s - r) \, d$ too far along the street in the reference frame, where $r$ is the fraction at which the reference time falls.
+Points measured before the reference time are placed too far back, and those after it too far forward.
+Registration fits the pose to all of them at once.
+Along a direction that the geometry constrains, it moves the pose by about the opposite of the average displacement of the points that constrain that direction, that is by $-c \, d$ with
+
+$$
+	c \approx \bar s - r , @tag(lo-gain)
+$$
+
+where $\bar s$ is the average fraction at which those points were measured.
+For a lidar that sees structure all around, $\bar s \approx \tfrac{1}{2}$.
+Deskewing to the start of the sweep gives $c \approx \tfrac{1}{2}$: an error in the deskewing twist moves the estimate by half of itself.
+Deskewing to the middle gives $c \approx 0$: the points deskewed too far forward and those deskewed too far back balance, and the error stretches the scan without moving it.
+
+The twist of the next sweep is predicted from the two latest estimates, so an error in the estimate becomes an error in the next deskewing, which becomes an error in the next estimate.
+
+<Statement {...stability} />
+
+<Proof>
+
+Let $v$ be the true motion per sweep in the given direction, and let $\hat x_k$ and $x_k$ be the estimated and true positions, so that $e_k = \hat x_k - x_k$ and $x_k - x_{k-1} = v$.
+The twist used for sweep $k$ is $\hat x_{k-1} - \hat x_{k-2}$, whose error is $d_k = e_{k-1} - e_{k-2}$.
+By hypothesis $e_k = -c \, d_k$, which is the recurrence.
+Its characteristic polynomial is $\lambda^2 + c \lambda - c$, and every solution tends to zero if and only if both roots lie in the open unit disc.
+By the Schur–Cohn criterion for a quadratic $\lambda^2 + a_1 \lambda + a_0$, this holds if and only if $\abs{a_0} < 1$ and $\abs{a_1} < 1 + a_0$, here $\abs{c} < 1$ and $\abs{c} < 1 - c$.
+For $c \ge 0$ the second condition reads $c < \tfrac{1}{2}$, and for $c < 0$ it always holds, so the two together are $-1 < c < \tfrac{1}{2}$.
+
+</Proof>
+
+Deskewing to the start of the sweep puts the loop at the boundary of stability, where whether it is stable depends on details.
+On this street the loop is not exactly at $c = \tfrac{1}{2}$, because the points that constrain the motion along the street, the ends of buildings and the poles, are not spread evenly over the sweep.
+If $c$ lands a little above one half, errors alternate in sign from sweep to sweep and grow, which is what the odometry that deskews to the start does: its estimates overshoot and undershoot alternately, by more each time, until registration loses the map.
+Deskewing to the middle puts $c$ near zero, where the loop is as stable as it can be and an error in the predicted twist barely reaches the estimate.
+
+The gain $c$ can be measured directly.
+The experiment below builds a local map from correctly deskewed sweeps, then deskews one more sweep with a twist that is wrong by a known amount along the street, registers it, and records how far the registered pose moves.
+
+```python
+{/code/examples/odometry.py#sensitivity}
+```
+
+<Sensitivity>
+
+The shift of the registered pose along the street against the error of the deskewing twist, for a reference time at the start and in the middle of the sweep.
+Their slopes are minus the gain $c$ of [](eq:lo-gain).
+The dashed line has slope $-\tfrac{1}{2}$, beyond which the loop is unstable.
+
+</Sensitivity>
+
+The measured gains are {stats.cStart} for the start of the sweep, just beyond the boundary, and {stats.cMiddle} for the middle, far inside it.
+The model behind [](eq:lo-gain) is crude, a registration reduced to an average along one direction, but it predicts both numbers to within the accuracy that matters.
+
+Whether a particular system crosses the boundary depends on where its constraining points fall in the sweep and on how its registration weights them.
+KISS-ICP, as published, deskews to the first point of the sweep and works well on real data [](cite:vizzo2023), with a robust loss that discounts the points the deskewing error moves most.
+The analysis says only that deskewing to the start leaves no margin, and that deskewing to the middle costs nothing and leaves a large one.
+
+The lesson generalises.
+Whenever an estimate is used to correct the data that produced the next estimate, the correction and the estimation form a closed loop, and the loop has a gain.
+Here the gain is set by where in the sweep the estimate lives, and choosing the middle makes the pose of a sweep the pose around which its points are balanced.
+
+## Drift
+
+With the reference time in the middle, how well does the odometry do?
+
+<Drift>
+
+The position error of the odometry against the distance driven, for a reference time in the middle and at the start of each sweep, and without deskewing at all.
+Deskewing to the start diverges, and its curve stops where the run was abandoned.
+
+</Drift>
+
+Over the {stats.distance} m of the run, the odometry that deskews to the middle ends {stats.middle} m from the truth, {stats.perCent}% of the distance travelled.
+Without deskewing, it ends {stats.raw} m away.
+That the raw odometry works at all is instructive.
+At constant velocity, every raw sweep is sheared in the same way relative to the sensor, and a map made of sheared sweeps is consistent with the next sheared sweep, so registration still finds the motion between them.
+The errors appear when the velocity changes, while the car accelerates and changes lane, and the raw odometry's error grows in exactly that part of the run.
+
+# What odometry cannot do
+
+Odometry estimates motion, not position.
+Each registration has an error, and the errors accumulate.
+The odometry frame is defined by the first sweep, and nothing ties it to the world.
+Three properties of the accumulation matter in practice.
+
+**It grows with distance, not with time.**
+A stationary car with a working lidar does not drift, because each sweep registers to the same map.
+The drift of lidar odometry is therefore quoted as a percentage of distance travelled, and a fraction of a per cent is typical of a good system on a good road.
+
+**It is largest where the geometry is weakest.**
+Along the street, only the ends of buildings and the poles constrain the motion, so the errors along the street are the largest ones, exactly as [](chap:registration) predicted from the Gauss–Newton matrix.
+In a tunnel, the odometry's estimate along the road is driven entirely by the constant-velocity prediction.
+
+**A heading error becomes a growing position error.**
+An error $\delta\psi$ in heading turns every later metre of travel by $\delta\psi$, so after a further distance $L$ the lateral error is about $L \, \delta\psi$.
+This is why the rotation of each registration deserves more care than its translation, and why a gyroscope, which measures the heading rate well, is the first sensor added to a lidar odometry.
+
+Bounding the drift needs a reference that does not move with the vehicle: a satellite fix, or a map built in advance.
+Localization against such a map is the subject of the next chapter.
+
+# Summary
+
+- A spinning lidar measures its points over a sweep, each in the frame of the sensor at the moment of firing.
+  Deskewing re-expresses them in one frame, and needs the motion within the sweep.
+- Within one sweep, a constant twist is an excellent model of a car's motion: its error is bounded by $\tfrac{1}{8} a T^2$ for an acceleration $a$, centimetres at most.
+  The difficulty is the value of the twist, not its shape.
+- Scan-to-map odometry predicts the motion as constant, deskews, registers to a local map with a correspondence distance adapted to the recent prediction errors, and inserts the result into the map.
+- Deskewing with the predicted motion closes a feedback loop between deskewing and registration.
+  Its gain is about the difference between the mean firing fraction of the constraining points and the fraction at which the reference time falls.
+  The loop is stable if and only if the gain lies in $(-1, \tfrac{1}{2})$, so deskewing to the start of the sweep is marginal and deskewing to its middle is robust.
+- Odometry drifts with distance, most along the directions that the geometry constrains least, and a heading error becomes a lateral error that grows with the distance driven.
