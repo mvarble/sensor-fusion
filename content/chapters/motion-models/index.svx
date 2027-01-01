@@ -1,0 +1,198 @@
+---
+title: Target motion models
+summary: How other road users are modelled as they move. The constant-velocity model and the choice of its noise, turning models, and the interacting multiple model filter for targets that switch between them.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import TrackingErrors from './TrackingErrors.svelte';
+	import errors from '$data/tracking/errors.json';
+	import * as ctrvDef from './statements/tm-ctrv.md';
+	import * as jump from './statements/tm-jump.md';
+	import * as exact from './statements/tm-exact.md';
+	import * as immDef from './statements/tm-imm.md';
+
+	// The numbers the prose quotes: mean errors in the straight part before
+	// the turn (1 to 4.8 s), in the turn (5.5 to 9 s) and after it.
+	const mean = (name, a, b) => {
+		const v = errors.rmse[name].slice(a, b);
+		return (v.reduce((s, x) => s + x, 0) / v.length).toFixed(2);
+	};
+	const phase = (name) => ({ straight: mean(name, 10, 48), turn: mean(name, 55, 90) });
+	// How long after the turn starts (at 5 s) and ends (at 9 s) the IMM's
+	// turning probability crosses one half.
+	const crossing = (from, above) => {
+		const k = errors.time.findIndex((t, i) => t >= from && (errors.turning[i] > 0.5) === above);
+		return (errors.time[k] - from).toFixed(1);
+	};
+	const stats = {
+		low: phase('CV, q = 1'),
+		high: phase('CV, q = 20'),
+		imm: phase('IMM'),
+		rise: crossing(5, true),
+		fall: crossing(9, false),
+	};
+</script>
+
+Localization estimates the state of the vehicle itself.
+Tracking estimates the state of everything else on the road: cars, cyclists and pedestrians, each known only through the detections that the vehicle's sensors report.
+A tracker needs a model of how its targets move, and the targets are not cooperating.
+They accelerate, brake and turn when they choose, and nothing in the measurements says in advance when that will be.
+
+This chapter treats a single target whose detections are known to be its own.
+It takes the constant-velocity model of the companion volume as its starting point, asks how its one parameter should be chosen, and finds that no single choice serves a target that sometimes drives straight and sometimes turns.
+The resolution is a model that switches between motion models, and the interacting multiple model filter that estimates it.
+The next chapter removes the assumption that the detections are labelled.
+
+The code is in `fusion/tracking.py`.
+The experiment follows a target that drives straight at 15 m/s for five seconds, turns at 0.4 rad/s for four, and drives straight again, with its position measured ten times a second with a standard deviation of half a metre.
+
+# What a tracker measures
+
+What does a detection say about a target?
+A lidar or camera pipeline reports objects, each with a position, usually the centre of a fitted box, and often an extent and a heading.
+A radar reports a range, an azimuth and, from the Doppler shift, a *range rate*, the component of the target's velocity along the line of sight.
+All of these are functions of a target's state corrupted by noise, and each gives an update of the Kalman family (*State Estimation*, §12.2).
+
+The measurement models in this chapter are the simplest: the position, with isotropic noise.
+Two features of the others are worth knowing from the start.
+A radar's noise is roughly independent in range and azimuth, so in Cartesian coordinates its covariance is an ellipse elongated across the line of sight, by the range times the azimuth's standard deviation, which at 100 m and half a degree is almost a metre.
+And the range rate measures velocity directly, which no position sensor does, and that is often the single most useful number a tracker receives: the next chapter shows what it is worth when two targets pass close to each other.
+
+# The constant-velocity model and its intensity
+
+The constant-velocity model treats each coordinate's acceleration as white noise of intensity $q$ (*State Estimation*, §6.3).
+In the plane, with the state $(x, y, \dot x, \dot y)$, it is the model of the companion volume in each axis.
+Its exact discretisation comes from Van Loan's block exponential, which the code uses for every linear model in this chapter.
+
+```python
+{fusion/tracking.py#van-loan}
+```
+
+```python
+{fusion/tracking.py#cv}
+```
+
+How should $q$ be chosen?
+The velocity of the model is a Brownian motion with variance $q$ per unit time, so over a time $\tau$ the model expects velocity changes of standard deviation $\sqrt{q \tau}$.
+Matching that to a real change of velocity $\Delta v$ over a time $\tau$ gives
+
+$$
+	q \approx \frac{(\Delta v)^2}{\tau} .
+$$
+
+A car cruising on a straight road changes its speed by perhaps a metre per second over several seconds, which suggests $q$ of order one.
+The turn of the experiment rotates a velocity of 15 m/s by 1.6 rad in four seconds, a change of about 21 m/s, which suggests $q$ of order one hundred.
+The two regimes call for values two orders of magnitude apart.
+
+Neither choice is good for a target that does both.
+With a small $q$, the filter trusts its prediction, averages the measurement noise well on the straight, and lags behind the target in the turn, where its prediction keeps going straight while the target does not.
+With a large $q$, it follows the turn, but on the straight it trusts the measurements almost as much as the model, and its estimate is nearly as noisy as they are.
+The figure at the end of the chapter shows both: the filter with $q = 1$ has a mean error of {stats.low.straight} m on the straight and {stats.low.turn} m in the turn, and the one with $q = 20$ has {stats.high.straight} m and {stats.high.turn} m.
+
+# Turning
+
+What model describes a turning car?
+A car does not accelerate sideways at random.
+It follows its heading, and it turns by changing its heading at a rate that is itself nearly constant through a bend.
+The *constant turn rate and velocity* model puts the heading and the turn rate in the state.
+
+<Statement {...ctrvDef} />
+
+The arc follows by integrating $\dot x = v \cos(\psi + \omega t)$ and $\dot y = v \sin(\psi + \omega t)$ from $0$ to $\Delta$.
+The limit $\omega \to 0$ is the straight line, and the code switches to it below a threshold, because the arc formula divides by $\omega$.
+
+```python
+{fusion/tracking.py#ctrv}
+```
+
+The model is nonlinear, so it is propagated by the extended Kalman filter, with the Jacobian of the transition computed here by finite differences.
+The process noise is found by linearising the continuous dynamics about the current state and applying Van Loan's formula to the linearisation.
+White noise on $\dot v$ and $\dot \omega$ then spreads into the position along the heading and across it, in the right proportions for the current speed.
+
+CTRV has relatives.
+The *coordinated turn* model keeps the velocity components in the state instead of the speed and heading, and the *constant turn rate and acceleration* model adds an acceleration.
+All of them are the same idea: model what a vehicle can do, rather than what a point mass can do.
+A pedestrian, who can step sideways, is better served by the constant-velocity model than by any of them.
+
+# Manoeuvres
+
+A target sometimes drives straight and sometimes turns.
+Can the model say so?
+A *jump Markov model* adds a discrete mode to the state, which switches at random between a small number of motion models.
+
+<Statement {...jump} />
+
+The mode is as much an unknown as the continuous state.
+Its transition probabilities encode how long a target typically stays in each mode: a probability $\pi_{jj}$ of staying means an expected dwell of $1 / (1 - \pi_{jj})$ steps.
+
+## The exact filter is intractable
+
+<Statement {...exact} />
+
+<Proof>
+
+Conditionally on a mode sequence $r_{1:k}$, the model is linear-Gaussian, and the conditional law of $\bfx_k$ given $\bfy_{1:k}$ and $\bfr_{1:k} = r_{1:k}$ is the Gaussian computed by the Kalman filter along that sequence (*State Estimation*, §8.2).
+The conditional law given $\bfy_{1:k}$ alone is the average of these over the conditional law of $\bfr_{1:k}$, which is a discrete law on $M^k$ sequences.
+
+</Proof>
+
+The number of terms doubles at every step for two modes, and no exact filter can keep them.
+Every practical filter for jump Markov models approximates the mixture by something of bounded size.
+The simplest keeps one Gaussian and forgets which mode produced it.
+The *generalised pseudo-Bayesian* filters keep one Gaussian per mode, or per pair of consecutive modes, merging the rest at every step.
+
+## The interacting multiple model filter
+
+The IMM filter keeps one Gaussian per mode, like the first-order pseudo-Bayesian filter, but it does the merging *before* the prediction rather than after the update [](cite:blom1988).
+
+<Statement {...immDef} />
+
+The mixing step is the interaction of the name.
+Filter $j$ is started not from its own previous estimate but from a blend of all of them, weighted by the probability that the target was in each mode given that it is now in mode $j$.
+The weights $\mu_{i \mid j}$ are Bayes' formula for that probability, with $c_j$ the predicted probability of mode $j$.
+The merged covariance includes the spread of the means, as a moment-matched mixture must.
+The cost is $M$ Kalman filters per step, the same as running the filters separately, and the approximation is markedly better than merging after the update, because the merged Gaussian is only ever used as the start of one prediction, whose process noise partly hides the error of the approximation.
+
+```python
+{fusion/tracking.py#imm}
+```
+
+For the experiment, the IMM has two modes on the CTRV state.
+The *straight* mode holds the turn rate at zero and has a small process noise.
+The *turning* mode lets the turn rate wander, with white noise on $\dot\omega$.
+Each mode stays put with probability 0.97 per step, an expected dwell of about three seconds.
+
+```python
+{fusion/tracking.py#imm-model}
+```
+
+```python
+{/code/examples/tracking.py#imm-filter}
+```
+
+<TrackingErrors>
+
+The root-mean-square position error at each time over fifty independent runs, for constant-velocity filters with $q = 1$ and $q = 20$ and for the IMM, and the IMM's average probability of its turning mode.
+The shaded interval is the turn.
+
+</TrackingErrors>
+
+The IMM has a mean error of {stats.imm.straight} m on the straight, as good as the filter with the small $q$, and {stats.imm.turn} m in the turn, better than the filter with the large one.
+Its average turning probability crosses one half {stats.rise} s after the turn starts, and falls back below it {stats.fall} s after the turn ends.
+The delay is the price of not knowing in advance, and it is where most of the IMM's error in the turn is made.
+
+The IMM is not a model of the target's intentions.
+It estimates which of a few motion models best explains the recent measurements, and it is only as good as the models in its bank.
+A bank designed for cars will be slow to recognise a pedestrian stepping off the kerb, and the usual remedy is different banks for different classes of target, chosen by the perception system's classification.
+
+# Summary
+
+- A tracker estimates the state of another road user from detections: positions from lidar and cameras, and range, azimuth and range rate from radar.
+- The constant-velocity model has one parameter, the intensity $q$ of its white-noise acceleration, which should be about $(\Delta v)^2 / \tau$ for the velocity changes $\Delta v$ over times $\tau$ that it must follow.
+  Cruising and manoeuvring call for values orders of magnitude apart.
+- The constant turn rate and velocity model puts the heading and the turn rate in the state and moves the target along arcs, as a car moves.
+- A jump Markov model switches between motion models, and its exact posterior is a mixture whose size grows exponentially.
+- The IMM filter keeps one Gaussian per mode and blends them before each prediction.
+  It matches the best single model in each regime, at the cost of a short delay at each switch.

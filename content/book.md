@@ -4,6 +4,8 @@ subtitle: Localization, tracking and calibration for autonomous vehicles, with t
 parts:
     - title: Registration and localization
       chapters: [registration, lidar-odometry, localization]
+    - title: Tracking
+      chapters: [motion-models]
 ---
 
 A vehicle that drives itself has to answer three questions many times a second.
