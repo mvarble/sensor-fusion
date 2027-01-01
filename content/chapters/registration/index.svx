@@ -1,0 +1,471 @@
+---
+title: Point-set registration
+summary: Aligning two lidar scans, or a scan and a map, by a rigid motion. Closed-form alignment, ICP and its variants, NDT, and what each one assumes about the surfaces being sampled.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import TopView from './TopView.svelte';
+	import Convergence from './Convergence.svelte';
+	import bias from '$data/registration/bias.json';
+	import * as known from './statements/rg-known.md';
+	import * as procrustes from './statements/rg-procrustes.md';
+	import * as information from './statements/rg-information.md';
+	import * as icpDef from './statements/rg-icp.md';
+	import * as monotone from './statements/rg-monotone.md';
+	import * as pointToPlane from './statements/rg-point-to-plane.md';
+	import * as plucker from './statements/rg-plucker.md';
+	import * as gicpDef from './statements/rg-gicp.md';
+	import * as ndtDef from './statements/rg-ndt.md';
+
+	// Where point-to-point ICP settles when started at the truth, in centimetres
+	// along the street, with and without the ground points.
+	const cm = (v) => Math.round(100 * Math.abs(v));
+	const shortfall = { ground: cm(bias['with ground'][0]), bare: cm(bias['without ground'][0]) };
+</script>
+
+A spinning lidar returns tens of thousands of points every tenth of a second, each a measured position of some surface in the sensor's frame.
+Three of the problems of this book come down to one question about such sets of points.
+Lidar odometry asks how the vehicle moved between two consecutive scans.
+Localization asks where the vehicle is in a map that was itself built from scans.
+Calibration asks where one lidar sits relative to another.
+In each case two sets of points sample the same surfaces from different poses, and the question is which rigid motion carries one set onto the other.
+That question is *point-set registration*, and this chapter is about the algorithms that answer it.
+
+The difficulty is not the optimisation over rigid motions, which the companion volume treats (*State Estimation*, §19.1).
+It is that the problem as first stated is not quite the right one.
+When the correspondences are known, the best rigid motion has a closed form.
+They are not known, and the usual remedy, pairing each point with its nearest neighbour, quietly assumes that the two scans sampled the *same points* of the world.
+They did not.
+The variants of the iterative closest point algorithm differ in what they assume about the surfaces between the samples, and this chapter treats them in that light.
+
+The chapter uses the conventions of the companion volume for $\SE(3)$: a pose $X = (R, t)$ acts by $X p = R p + t$, and increments compose on the right, $X \oplus \tau = X \Exp(\tau)$ with $\tau = (\rho, \theta)$ (*State Estimation*, §17.2).
+The code is in `fusion/registration.py`, and the experiments register two scans of a simulated street.
+
+# Alignment with known correspondences
+
+Suppose, for the moment, that the pairing is known.
+Each source point $p_i$, measured in the frame of the scan to be placed, is known to correspond to a target point $q_i$, measured in the frame of the reference scan or map.
+What pose of the source frame in the target frame best explains the pairs?
+
+<Statement {...known} />
+
+The probabilistic reading is the usual one.
+If the target points are exact and each source point is measured with independent isotropic Gaussian noise, $X p_i - q_i$ is that noise rotated by $R$, so it is still isotropic, and the registration problem is maximum likelihood.
+Nonisotropic noise would change the weights to matrices, which is where the later sections of this chapter go.
+
+## Eliminating the translation
+
+For a fixed rotation $R$, the cost is a convex quadratic in $t$.
+Setting its gradient to zero,
+
+$$
+	\sum_{i=1}^n w_i (R p_i + t - q_i) = 0 ,
+$$
+
+so with the weighted centroids $\bar p \defeq \sum_i w_i p_i$ and $\bar q \defeq \sum_i w_i q_i$, the optimal translation is
+
+$$
+	t^\star(R) = \bar q - R \bar p . @tag(rg-translation)
+$$
+
+The best rigid motion carries the centroid of the source onto the centroid of the target.
+Substituting [](eq:rg-translation) and writing $p_i' \defeq p_i - \bar p$ and $q_i' \defeq q_i - \bar q$ for the centred points, the cost becomes
+
+$$
+	\begin{aligned}
+	\sum_i w_i \norm{R p_i' - q_i'}^2
+	&= \sum_i w_i \big( \norm{p_i'}^2 + \norm{q_i'}^2 \big) - 2 \sum_i w_i \, q_i'^\T R p_i' \\
+	&= \text{const} - 2 \tr(R^\T M), \qquad M \defeq \sum_i w_i \, q_i' p_i'^\T .
+	\end{aligned}
+$$
+
+The first step used $\norm{R p'} = \norm{p'}$.
+The second used the cyclic property of the trace, which turns $q'^\T R p'$ into $\tr(R^\T q' p'^\T)$.
+Minimising the cost is therefore the same as maximising $\tr(R^\T M)$, the Frobenius inner product of $R$ with the *cross-covariance* $M$ of the two point sets, over rotations.
+This is the *orthogonal Procrustes problem* restricted to proper rotations, and it has a closed form.
+
+## The optimal rotation
+
+<Statement {...procrustes} />
+
+<Proof>
+
+Substituting the decomposition and using the cyclic property of the trace,
+
+$$
+	\tr(R^\T M) = \tr(R^\T U S V^\T) = \tr(Z S), \qquad Z \defeq V^\T R^\T U .
+$$
+
+As $R$ ranges over $\SO(3)$, $Z$ ranges over the orthogonal matrices whose determinant is $\det(V) \det(U)$, that is $\det(U V^\T)$.
+The objective is $\sum_k s_k z_{kk}$.
+
+If $\det(U V^\T) = 1$, then $Z \in \SO(3)$ and every $z_{kk} \le 1$, so the objective is at most $s_1 + s_2 + s_3$, with equality at $Z = I$, that is $R = U V^\T$.
+If moreover $s_1, s_2 > 0$, equality forces $z_{11}$ and $z_{22}$ to equal $1$, hence $Z = \diag(1, 1, \pm 1)$, and $\det Z = 1$ leaves $Z = I$.
+
+If $\det(U V^\T) = -1$, write $Z = W D$ with $W \in \SO(3)$.
+The objective becomes $c_1 w_{11} + c_2 w_{22} + c_3 w_{33}$ with $c \defeq (s_1, s_2, -s_3)$.
+By Rodrigues' formula (*State Estimation*, §17.1), a rotation by angle $\varphi$ about a unit axis $a$ has diagonal entries $w_{kk} = \cos\varphi + (1 - \cos\varphi) a_k^2$.
+Hence
+
+$$
+	\sum_k c_k w_{kk} = \cos\varphi \sum_k c_k + (1 - \cos\varphi) \sum_k c_k a_k^2 \le s_1 + (s_2 - s_3) \cos\varphi \le s_1 + s_2 - s_3 .
+$$
+
+The first inequality holds because $\sum_k c_k a_k^2$ is an average of the $c_k$, the largest of which is $s_1$, and the second because $s_2 \ge s_3$.
+Equality holds at $W = I$, that is $Z = D$ and $R = U D V^\T$.
+If $s_2 > s_3$, the second inequality is strict unless $\cos\varphi = 1$, that is unless $W = I$, so the maximiser is unique.
+
+</Proof>
+
+The determinant correction is not a technicality.
+Without it, the maximiser over all orthogonal matrices, $U V^\T$, is a reflection whenever $\det(U V^\T) = -1$, which happens for nearly planar or very noisy point sets.
+A reflected "rotation" passed downstream corrupts every later computation silently.
+The result is due to Kabsch for the case $\det(U V^\T) = 1$, and the correction and the extension to a similarity transformation are Umeyama's [](cite:umeyama1991).
+The code computes the centroids, the cross-covariance, its singular value decomposition, and the corrected rotation, in that order.
+
+```python
+{fusion/registration.py#align}
+```
+
+The uniqueness conditions have a geometric meaning.
+When the points are collinear, $M$ has rank one, and any rotation about their line gives the same cost.
+The next result makes this quantitative, and its pattern, information about the pose read off from the geometry of the points, recurs through the rest of the chapter.
+
+<Statement {...information} />
+
+<Proof>
+
+The residual of the $i$-th point after a right increment is $e_i(\tau) = (X \oplus \tau) p_i - q_i$, whose Jacobian at $\tau = 0$ is computed below, in [](eq:rg-jacobian), as $J_i = R \, [I \;\, {-p_i^\wedge}]$.
+Its noise is $R$ times an isotropic Gaussian, so the information is $\sigma^{-2} \sum_i J_i^\T J_i$.
+Using $R^\T R = I$ and $(p^\wedge)^\T = -p^\wedge$,
+
+$$
+	J_i^\T J_i = \begin{bmatrix} I & -p_i^\wedge \\ p_i^\wedge & -p_i^\wedge p_i^\wedge \end{bmatrix} .
+$$
+
+Summing, the translation block is $n I$, and the Schur complement that marginalises it out is
+
+$$
+	-\sum_i p_i^\wedge p_i^\wedge + n \, \bar p^\wedge \bar p^\wedge = -\sum_i p_i'^\wedge p_i'^\wedge = \sum_i \big( \norm{p_i'}^2 I - p_i' p_i'^\T \big) ,
+$$
+
+where the middle equality is the expansion of $p_i' = p_i - \bar p$, and the last is the identity $a^\wedge a^\wedge = a a^\T - \norm{a}^2 I$.
+Finally, $\theta^\T \big( \norm{p'}^2 I - p' p'^\T \big) \theta = \norm{p' \times \theta}^2$, which vanishes exactly when $p'$ and $\theta$ are parallel.
+
+</Proof>
+
+A mechanical analogy is exact here.
+The rotation about an axis is determined as well as a rigid body made of the points resists being spun about that axis through its centre of mass.
+Points spread far from their centroid, in directions perpendicular to the axis, pin the rotation down.
+This is why a distant pole in a lidar scan constrains the heading far more than a nearby one does.
+
+# Iterative closest point
+
+The correspondences are, of course, not known.
+A lidar does not label its points, and two scans from different poses hit different points of every surface.
+How can the alignment of the previous section be used anyway?
+
+The iterative closest point algorithm, ICP, guesses the correspondences from the current estimate of the pose, aligns, and repeats [](cite:besl1992).
+
+<Statement {...icpDef} />
+
+The association step is a nearest-neighbour query.
+The target points are stored once in a $k$-d tree, so that each query costs about $\log m$ operations.
+A pair is kept only if the two points are closer than $d$, which discards source points that see something the target does not, such as a car that has since driven away.
+
+```python
+{fusion/registration.py#correspond}
+```
+
+The algorithm itself is then a short loop around [%full](statement:rg-procrustes).
+
+```python
+{fusion/registration.py#icp}
+```
+
+Why does this converge at all?
+The two steps minimise one cost, alternately in the correspondences and in the pose, and the rejection of distant pairs is not an ad hoc addition but part of that cost.
+
+<Statement {...monotone} />
+
+<Proof>
+
+Let $K = K_k$ and $\pi = \pi_k$.
+For $i \in K$, the $i$-th term of $F(X_k)$ is $\norm{X_k p_i - q_{\pi(i)}}^2$, since $q_{\pi(i)}$ is the nearest target point and lies within $d$.
+For $i \notin K$, the nearest target point lies at distance at least $d$, so the term is $d^2$.
+The pose $X_{k+1}$ minimises $\sum_{i \in K} \norm{X p_i - q_{\pi(i)}}^2$ over $X$, and each term of $F(X_{k+1})$ is at most the corresponding term with the old correspondent, or at most $d^2$.
+Hence
+
+$$
+	F(X_{k+1}) \le \sum_{i \in K} \norm{X_{k+1} p_i - q_{\pi(i)}}^2 + \abs{K^c} \, d^2 \le \sum_{i \in K} \norm{X_k p_i - q_{\pi(i)}}^2 + \abs{K^c} \, d^2 = F(X_k) .
+$$
+
+A nonincreasing sequence bounded below by zero converges.
+
+</Proof>
+
+The cost $F$ is the truncated quadratic loss of *State Estimation*, §11.4, applied to the distance from each source point to the target *set*.
+So the correspondence distance $d$ is a robustness parameter in the precise sense of M-estimation: a residual beyond $d$ contributes a constant and exerts no pull on the pose.
+The price is the usual one.
+The truncated loss is not convex, $F$ has many local minima, and ICP converges to whichever one the initial guess leads it to.
+Rusinkiewicz and Levoy catalogue the many variants of the association and rejection steps [](cite:rusinkiewicz2001), and Pomerleau, Colas and Siegwart survey the field as it is practised in mobile robotics [](cite:pomerleau2015).
+
+## The running example
+
+The experiments of this chapter use a simulated street: a flat ground, buildings as boxes on both sides, and poles along the kerbs.
+A lidar with 32 beams between $-25$ and $15$ degrees of elevation, spinning at ten revolutions per second, scans it from two poses, $1.5$ m apart along the street and $4$ degrees apart in heading.
+The source scan is reduced to one point per cube of side $0.5$ m, a *voxel filter*, which evens out the density of points near and far from the sensor.
+
+```python
+{/code/examples/registration.py#setup}
+```
+
+The figure shows point-to-point ICP, and its variant of the next section, at work on these two scans from the initial guess $X_0 = I$.
+
+<TopView>
+
+The target scan (grey) and the source scan (colour) placed by the estimate after each iteration, from above.
+Faint outlines show the source at the true pose.
+Step through the iterations of each method: point-to-point ICP moves most of the way in its first few iterations, then creeps along the street and stops short of the truth.
+
+</TopView>
+
+## Where point-to-point ICP stops
+
+The figure shows something that the convergence result does not rule out, and it is worth understanding, because it is the most common failure of ICP on lidar data.
+Point-to-point ICP converges to a pose that is wrong along the street, although the two scans overlap well and the initial error was small.
+Is this a local minimum that a better initial guess would avoid?
+
+It is not.
+Started *at the true pose*, point-to-point ICP walks away from it and settles {shortfall.ground} cm short along the street.
+The truth is not a fixed point of the algorithm.
+
+```python
+{/code/examples/registration.py#bias}
+```
+
+The reason is sampling.
+The source points on the ground lie on circles around the source sensor, one circle per beam, and the target points on circles around the target sensor.
+Nothing in the world is at those circles.
+They move with the sensor.
+Point-to-point ICP measures the distance from a source point to the nearest target *sample*, so it prefers the poses at which the source circles lie on top of the target circles, and that is the pose at which the two sensors coincide.
+The ground pulls the estimate back toward zero motion.
+The facades pull less, but the same way, because their samples are also arranged along the scan lines.
+With the ground points removed, the same experiment settles {shortfall.bare} cm short instead.
+
+The lesson is that the point-to-point cost has the wrong minimiser: not a numerical defect, a modelling one.
+It treats the target samples as the surface.
+The rest of the chapter replaces them by better models of the surface.
+
+# Point-to-plane ICP
+
+If the target samples are not the surface, what is?
+Near each target point, a surface seen by a lidar is usually smooth, and the simplest model is its tangent plane.
+Point-to-plane ICP measures the distance from each transformed source point to the tangent plane at its correspondent, so a source point is free to slide along the surface it sampled [](cite:chen1992).
+
+<Statement {...pointToPlane} />
+
+## Normals from neighbourhoods
+
+The tangent plane needs a normal, which the points do not come with.
+The standard estimate takes the $k$ nearest neighbours of each target point and computes their covariance.
+On a plane, the neighbours spread in two directions and not in the third, so the eigenvector of the smallest eigenvalue is the normal.
+The ratios of the eigenvalues say how planar the neighbourhood is, which the later sections use.
+
+```python
+{fusion/registration.py#local-shape}
+```
+
+The sign of such a normal is arbitrary, which is harmless, since the cost squares it.
+
+## The Gauss–Newton step
+
+Unlike the point-to-point cost, the point-to-plane cost has no closed-form minimiser, because the rotation enters each residual through the product $n^\T R p$, not through an inner product with a single matrix.
+It is minimised by Gauss–Newton on $\SE(3)$, one step per association (*State Estimation*, §19.1).
+The step needs the Jacobian of a transformed point with respect to a right increment.
+With $\Exp(\tau) = (\Exp(\theta), V(\theta) \rho)$,
+
+$$
+	(X \oplus \tau) \, p = R \big( \Exp(\theta) p + V(\theta) \rho \big) + t .
+$$
+
+At $\tau = 0$, $V(0) = I$, and to first order in $\theta$
+
+$$
+	\Exp(\theta) p = p + \theta \times p + O(\norm{\theta}^2) = p - p^\wedge \theta + O(\norm{\theta}^2) ,
+$$
+
+so
+
+$$
+	\frac{\partial \, (X \oplus \tau) \, p}{\partial \tau} \bigg|_{\tau = 0} = R \, [I \;\, {-p^\wedge}] . @tag(rg-jacobian)
+$$
+
+```python
+{fusion/registration.py#point-jacobian}
+```
+
+The residual of a pair is $e_i = n_i^\T (X p_i - q_i)$, writing $n_i$ and $q_i$ for the normal and point of its correspondent, and its Jacobian is $a_i^\T \defeq n_i^\T R \, [I \;\, {-p_i^\wedge}]$.
+The Gauss–Newton step $\delta$ solves the normal equations
+
+$$
+	\Big( \sum_i a_i a_i^\T \Big) \delta = - \sum_i a_i e_i ,
+$$
+
+and the pose is updated to $X \oplus \delta$.
+The code forms the signed distances and the rows $a_i^\T$, solves, and updates.
+
+```python
+{fusion/registration.py#point-to-plane}
+```
+
+## What a plane pins down
+
+The rows $a_i$ have a geometric meaning, which explains both why point-to-plane ICP works and where it fails.
+
+<Statement {...plucker} />
+
+<Proof>
+
+With $m \defeq R^\T n$, the row is $n^\T R \, [I \;\, {-p^\wedge}] = [m^\T \;\, {-m^\T p^\wedge}]$.
+Because $p^\wedge$ is skew-symmetric, $-m^\T p^\wedge$ is the transpose of $p^\wedge m$, which is $p \times m$.
+The kernel of $\sum_i a_i a_i^\T$ is the common kernel of the rows.
+Finally, by the cyclic symmetry of the triple product,
+
+$$
+	a_i^\T (\rho, \theta) = m_i^\T \rho + (p_i \times m_i)^\T \theta = m_i^\T (\rho + \theta \times p_i) .
+$$
+
+</Proof>
+
+The vector $a_i = (m_i, p_i \times m_i)$ is, up to the ordering of its blocks, the Plücker coordinate vector of the line through $p_i$ in the direction of the normal.
+Each correspondence measures one component of the motion: the component of the displacement of $p_i$ along its normal.
+A motion that moves every point within its own plane is invisible.
+
+On the street this is a real limitation, and it is the one that matters for localization.
+The ground has normals along $z$, and the facades on both sides have normals along $\pm y$.
+Neither measures a translation along the street, $\rho = (1, 0, 0)$.
+Only the ends of buildings, the gaps between them and the poles have normals with a component along $x$, and the estimate along the street is only as good as those few points.
+In a tunnel, or on a road between two long walls, there are none, and the translation along the road is not observable from the geometry at all.
+The rows $a_i$ are the input to the degeneracy tests of localization, which look at the eigenvalues of $H$ rather than hoping that it is well conditioned.
+
+## Convergence
+
+On the running example, point-to-plane ICP reaches the true pose to within a few centimetres in a handful of iterations, where point-to-point ICP stalled.
+Both facts have the same explanation.
+Close to the solution, a point-to-plane residual vanishes to first order when the source point slides along its plane, so the cost is a good local model of the registration error, and Gauss–Newton converges fast, because the residuals at the solution are nearly zero.
+Point-to-point ICP, by contrast, is an alternating minimisation, and its progress along a weakly constrained direction is limited by how far the correspondences move per iteration, which is roughly the spacing of the target samples.
+The comparison is plotted at the end of the next section, with the two methods still to come.
+
+# Generalized ICP
+
+Point-to-plane ICP models the target as planes but the source as exact points.
+Both scans were measured by the same kind of sensor.
+Is there a formulation that treats them symmetrically, and that contains both point-to-point and point-to-plane ICP as special cases?
+
+Generalized ICP, GICP, does this by modelling each point as a Gaussian sample, with a covariance that describes the local shape of the surface around it [](cite:segal2009).
+
+<Statement {...gicpDef} />
+
+The special cases are read off from the covariances.
+With $C^p_i = 0$ and $C^q_j = I$, the cost is the point-to-point cost.
+With $C^p_i = 0$ and $C^q_j = n_j n_j^\T + \lambda (I - n_j n_j^\T)$, the weight matrix is $(C^q_j)^\inv = n_j n_j^\T + \lambda^\inv (I - n_j n_j^\T)$, and as $\lambda \to \infty$ the cost tends to the point-to-plane cost.
+The plane-to-plane choice sits between them.
+Each covariance is a thin disc aligned with the local surface, so a pair of points on the same plane is penalised only for the separation of the planes.
+
+```python
+{fusion/registration.py#gicp-covariance}
+```
+
+The weight of a pair depends on the rotation through $R C^p_i R^\T$.
+The implementation here, like most, holds the weights fixed within each Gauss–Newton step and recomputes them at the next association, which makes each step a weighted linear least-squares problem.
+With the residual $e_i = q_{\pi(i)} - X p_i$, the Jacobian is $-R \, [I \;\, {-p_i^\wedge}]$ by [](eq:rg-jacobian).
+
+```python
+{fusion/registration.py#gicp}
+```
+
+The symmetric model pays off when both scans are sparse.
+Point-to-plane ICP trusts the target normals and none of the source's structure.
+GICP uses the source's structure too, which makes it less sensitive to noisy normals on either side and widens the basin from which it converges.
+It remains a nearest-neighbour method, and the association still matches samples to samples.
+
+# The normal distributions transform
+
+Every method so far searches for a nearest neighbour of every source point at every iteration.
+Can the target be summarised once, so that no search is needed?
+
+The normal distributions transform, NDT, replaces the target points by a piecewise Gaussian density [](cite:biber2003).
+It divides space into cubes, fits a Gaussian to the target points in each occupied cube, and scores a pose by the likelihood of the transformed source points under the Gaussians of the cubes they fall into [](cite:magnusson2009).
+
+<Statement {...ndtDef} />
+
+The grid is built once.
+A cube with too few points to estimate a covariance is left empty, and the covariances are regularised by raising their small eigenvalues, because a cube containing a patch of plane has a nearly singular covariance.
+
+```python
+{fusion/registration.py#ndt-grid}
+```
+
+The cost has the form of the GICP cost with the correspondent $(q_{\pi(i)}, C^q_{\pi(i)})$ replaced by the cube's $(\mu_{c(i)}, \Sigma_{c(i)})$ and the source covariance set to zero.
+The association is now a lookup, the cube containing the transformed point.
+The original formulations do not use the Gaussian likelihood as it stands, but a mixture of it with a uniform density for outliers, and the gradient of that score reweights each point much as a robust loss does.
+The implementation here keeps the Gaussian cost and instead discards points whose squared Mahalanobis distance to their cube exceeds a gate, which is again a truncated quadratic.
+
+```python
+{fusion/registration.py#ndt}
+```
+
+The price of the lookup is a smaller basin of convergence.
+A point that the current estimate places in the wrong cube sees only that cube's Gaussian, or nothing if the cube is empty, so NDT cannot correct an initial error much larger than the cube.
+The remedy is to register *coarse to fine*: first with large cubes, whose Gaussians are wide and overlap the truth from far away, then with successively smaller ones, each started from the previous estimate.
+The experiment below uses cubes of side $8$, $4$, $2$ and $1$ m.
+
+<Convergence>
+
+The error of the estimate after each iteration, for the four methods on the same pair of scans from the same initial guess.
+Point-to-point ICP stalls at the biased pose of the previous section.
+Point-to-plane ICP and GICP converge in a few Gauss–Newton steps.
+NDT runs through four cube sizes, coarse to fine, which accounts for its longer curve.
+
+</Convergence>
+
+# What registration needs from its input
+
+The experiments suggest a short list of conditions under which registration works, and its failures in practice are violations of them.
+
+**An initial guess inside the basin.**
+Every method here converges locally.
+In odometry, the guess comes from a motion model or an inertial sensor, and in localization from the previous estimate, so the basin is rarely the problem until something else has already gone wrong, such as a relocalization after a long outage.
+
+**Geometry that constrains every direction.**
+[%full](statement:rg-plucker) says which directions the points measure.
+A corridor, a tunnel, an open field or a bridge between two parapets leaves a direction unmeasured, and registration then returns a pose that is arbitrary along it, with no warning unless the information matrix is inspected.
+
+**A model of the surface, not of the samples.**
+The bias of point-to-point ICP is a consequence of treating samples as surface.
+Point-to-plane, plane-to-plane and NDT all model the surface locally, and the density of the samples should be made roughly uniform by a voxel filter before any of them is run.
+
+**A rigid scene, measured at one instant.**
+Moving cars and pedestrians violate rigidity, and the correspondence distance and robust losses are the defence.
+The other assumption is subtler.
+The points of a lidar scan are measured over a tenth of a second, during which a car on a highway travels three metres.
+A scan is therefore not a snapshot from one pose, and registering it as if it were is the subject of the next chapter.
+
+KISS-ICP shows how far a careful point-to-point ICP can go when these conditions are managed deliberately, with a voxel-filtered local map, an adaptive correspondence distance and a constant-velocity motion prior [](cite:vizzo2023).
+Its choices are a good checklist for any registration pipeline.
+
+# Summary
+
+- With known correspondences, the best rigid motion maps centroid to centroid, and its rotation is $U D V^\T$ from the singular value decomposition of the cross-covariance, with the determinant correction that rules out reflections.
+  The rotation is as well determined as the inertia tensor of the points about their centroid is nonsingular.
+- ICP alternates nearest-neighbour association with alignment.
+  It monotonically decreases a truncated quadratic cost, of which the correspondence distance is the truncation, and converges to a local minimum.
+- Point-to-point ICP treats the target samples as the surface, which biases it on lidar data, whose samples are arranged around the sensor.
+- Point-to-plane ICP, minimised by Gauss–Newton with the Jacobian $R \, [I \;\, {-p^\wedge}]$, lets points slide along surfaces.
+  Each correspondence measures the motion of its point along its normal, so the directions that no normal sees are unobservable.
+- GICP models both scans by local Gaussians and contains point-to-point and point-to-plane ICP as limits.
+  NDT models the target by a grid of Gaussians, trading the nearest-neighbour search for a smaller basin, which a coarse-to-fine schedule recovers.
+- Registration assumes an initial guess in the basin, geometry that constrains every direction, a surface model rather than a sample model, and a rigid scene measured at one instant.

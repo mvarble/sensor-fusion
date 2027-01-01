@@ -1,0 +1,9 @@
+node_modules/
+build/
+.svelte-kit/
+.vite/
+*.log
+.data/
+.venv/
+__pycache__/
+.pytest_cache/
