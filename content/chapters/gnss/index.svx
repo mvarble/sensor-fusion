@@ -1,0 +1,200 @@
+---
+title: Satellite navigation and its integrity
+summary: Pseudoranges and the least-squares fix, dilution of precision as the sky is masked, and receiver autonomous integrity monitoring, which shows how a satellite with little redundancy can pull the fix tens of metres before the residual test notices.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Masking from './Masking.svelte';
+	import Ramp from './Ramp.svelte';
+	import masking from '$data/gnss/masking.json';
+	import ramp from '$data/gnss/ramp.json';
+	import * as pseudorangeDef from './statements/gn-pseudorange.md';
+	import * as fixProp from './statements/gn-fix.md';
+	import * as residual from './statements/gn-residual.md';
+	import * as protectionDef from './statements/gn-protection.md';
+
+	// The numbers the prose quotes.
+	const at = (mask) => masking.mask.indexOf(mask);
+	const half = (s) => {
+		const k = s.detection.findIndex((d) => d >= 0.5);
+		return { bias: ramp.bias[k], error: s.error[k].toFixed(0) };
+	};
+	const hard = ramp.satellites.hardest;
+	const easy = ramp.satellites.easiest;
+	const stats = {
+		hdopOpen: masking.hdop[at(5)].toFixed(2),
+		hplOpen: masking.hpl[at(5)].toFixed(0),
+		count35: masking.count[at(35)],
+		hdop35: masking.hdop[at(35)].toFixed(1),
+		vdop35: masking.vdop[at(35)].toFixed(1),
+		hpl35: masking.hpl[at(35)].toFixed(0),
+		hardBias: half(hard).bias,
+		hardError: half(hard).error,
+		easyBias: half(easy).bias,
+		easyError: half(easy).error,
+		hardElevation: Math.round(hard.elevation),
+		easyElevation: Math.round(easy.elevation),
+		hardSlope: hard.slope.toFixed(1),
+		easySlope: easy.slope.toFixed(1),
+	};
+</script>
+
+A satellite navigation receiver gives a position anywhere on Earth, with no map and no drift.
+It is the only sensor on a car that measures the position in a global frame directly, and it is what ties the map frame of [](chap:frames) to the Earth.
+It is also the sensor whose errors are hardest to see from inside the car: a reflected signal produces a position that is wrong by tens of metres and looks exactly like a correct one.
+
+This chapter treats the simplest use of the signals, the position fix from code pseudoranges, and then the question that matters more for an autonomous vehicle than accuracy: how a receiver can know that its fix is wrong.
+The satellites of the Global Positioning System, GPS, are used as the example, and everything applies equally to Galileo, GLONASS and BeiDou, which a modern receiver tracks together; the collective name is GNSS, global navigation satellite systems.
+
+The code is in `fusion/gnss.py`.
+
+# Pseudoranges
+
+What does a receiver measure?
+Each satellite broadcasts a code that tells the receiver, in effect, when the signal left the satellite according to the satellite's atomic clock, and where the satellite was.
+The receiver notes when the signal arrived according to its own clock, which is a cheap quartz oscillator, not an atomic clock.
+The difference, times the speed of light, would be the range, if the two clocks agreed.
+They do not, and the disagreement is the same for every satellite, so it becomes a fourth unknown.
+
+<Statement {...pseudorangeDef} />
+
+The term $\bfepsilon_i$ is where everything difficult lives.
+The ionosphere delays the signal by an amount that depends on the electron content along the path and on the signal's frequency, and a broadcast model removes only part of it; receivers that track two frequencies remove most of the rest, because the delay scales as the inverse square of the frequency.
+The troposphere adds a delay that a model predicts well from the elevation.
+The satellite's broadcast orbit and clock are slightly wrong.
+And near the receiver, the signal arrives by more than one path.
+
+*Multipath* is the error that matters most on a road.
+A signal reflected by a building arrives later than the direct one, and the receiver's correlator, which sees the sum, measures a range that is too long.
+When the direct path is blocked altogether and only the reflection arrives, a *non-line-of-sight* reception, the error is the whole extra length of the reflected path, which in a street of tall buildings can be tens of metres.
+Its statistics are not those of noise.
+It depends on the geometry of the street and changes slowly as the car moves, so it looks like a bias that grows and fades over seconds.
+
+Carrier-phase positioning, in which the receiver tracks the phase of the carrier wave and resolves its integer number of cycles against a reference station, reaches centimetres in the open and is how many vehicles use GNSS.
+It shares the geometry of the code solution, and the integrity questions of this chapter apply to it too.
+
+# The position fix
+
+With four unknowns, four pseudoranges suffice, and every satellite beyond the fourth adds redundancy.
+The pseudoranges are nonlinear in the position, but the satellites are twenty thousand kilometres away, so the problem is nearly linear over the receiver's uncertainty and Gauss–Newton converges in a few iterations from the centre of the Earth.
+
+<Statement {...fixProp} />
+
+<Proof>
+
+The Jacobian of $\norm{s_i - p} + \beta$ with respect to $(p, \beta)$ is $(-u_i^\T, 1)$, so $G$ is the Jacobian of the model, and to first order the estimate is the linear least-squares estimate, whose covariance with white noise of variance $\sigma^2$ is $\sigma^2 (G^\T G)^\inv$.
+The root-mean-square horizontal error is the square root of the trace of the horizontal block of the covariance, $\sigma \sqrt{Q_{11} + Q_{22}}$.
+
+</Proof>
+
+```python
+{fusion/gnss.py#fix}
+```
+
+The dilution of precision depends only on the directions to the satellites.
+Satellites spread over the sky give small values, and satellites bunched in one part of it give large ones, because their lines of sight are nearly parallel and the position along the common direction is barely determined.
+The vertical is always worse than the horizontal, because every satellite is above the horizon: nothing constrains the position from below.
+
+```python
+{fusion/gnss.py#dop}
+```
+
+A street of tall buildings blocks the low satellites, which are the ones that give horizontal geometry.
+The experiment simulates twenty satellites spread over the sky, and raises the elevation mask as a street would, in a cruder way, since a real street blocks low satellites across its axis and not along it.
+
+```python
+{fusion/gnss.py#constellation}
+```
+
+```python
+{/code/examples/gnss.py#masking}
+```
+
+<Masking>
+
+The horizontal and vertical dilution of precision, with the number of satellites in view above, and the horizontal protection level of the next section, as the elevation mask rises from 5° to 40°.
+The pseudorange noise is 3 m.
+
+</Masking>
+
+In the open, the HDOP is {stats.hdopOpen}, so a pseudorange noise of three metres gives a horizontal error of about two metres.
+With a mask of 35°, {stats.count35} satellites remain, and the HDOP and VDOP rise to {stats.hdop35} and {stats.vdop35}.
+The satellites that remain are the ones near the zenith, so the loss falls on the horizontal position, the one a car needs.
+
+# Knowing that the fix is wrong
+
+The fix is a least-squares estimate, and its covariance, $\sigma^2 (G^\T G)^\inv$, assumes that every $\bfepsilon_i$ has mean zero.
+A multipath bias violates that, and the covariance does not change.
+The receiver needs a test that looks at the data, and with more than four satellites it has one: the residuals.
+
+<Statement {...residual} />
+
+<Proof>
+
+The estimate is $\hat \xi \defeq A \bfy$, so the residuals are $\bfy - G A \bfy$, which is $S \bfy$, and $S G = 0$, so $\bfe = S \bfepsilon$.
+$S$ is symmetric and idempotent, of rank $n - 4$, so writing $\bfepsilon = f + \sigma \bfz$ with $\bfz$ standard normal, $\norm{\bfe}^2 / \sigma^2 = \norm{S (\bfz + f / \sigma)}^2$ is the squared norm of a Gaussian vector in an $(n - 4)$-dimensional subspace, with identity covariance there and mean $S f / \sigma$.
+That is the noncentral $\chi^2$ law with $n - 4$ degrees of freedom and noncentrality $\norm{S f}^2 / \sigma^2 = f^\T S f / \sigma^2$.
+The estimate is $\xi + A \bfepsilon$, which has mean $\xi + A f$.
+
+</Proof>
+
+The proposition says two things about a fault on one satellite.
+The test sees it through $S_{ii}$, the part of that satellite's measurement that the others cannot explain away.
+The estimate sees it through $A_{\mathrm{H}} e_i$, how much that measurement moves the horizontal position.
+Their ratio, the *slope*, is how much horizontal error a fault on that satellite can cause per unit of what the test sees.
+A satellite with a large slope moves the fix a lot and is checked by the others only a little; it is the satellite whose faults are dangerous.
+
+<Statement {...protectionDef} />
+
+```python
+{fusion/gnss.py#raim}
+```
+
+The residual test is the original form of RAIM, due to Parkinson and Axelrad [](cite:parkinson1988).
+It needs at least five satellites to detect a fault and six to identify and exclude the faulty one, by repeating the test with each satellite left out in turn.
+Aviation uses it, with the protection level compared against an *alert limit* that the operation allows: if the protection level exceeds it, the position is declared unavailable for that operation, whatever its apparent accuracy.
+
+## A slowly growing fault
+
+How large an error can pass the test?
+In the open, the protection level is {stats.hplOpen} m.
+With the mask at 35° it is {stats.hpl35} m, and the experiment shows why, with nine satellites in view and a bias growing on one of them as multipath would.
+
+```python
+{/code/examples/gnss.py#ramp}
+```
+
+<Ramp>
+
+With nine satellites in view and pseudorange noise of 3 m: the horizontal error caused by a bias on one satellite, and the probability that the residual test, with a false alarm rate of $10^{-3}$, detects it, for the satellite with the largest slope and the one with the smallest.
+The curves are the noncentral $\chi^2$ law of the proposition and the dots are simulated detection rates.
+
+</Ramp>
+
+For the satellite at {stats.easyElevation}° elevation, whose slope is {stats.easySlope} m, the test detects a bias half of the time once it reaches {stats.easyBias} m, when the horizontal error it causes is only {stats.easyError} m.
+That satellite is well checked by the others.
+For the satellite at {stats.hardElevation}°, whose slope is {stats.hardSlope} m, the test reaches even odds only at a bias of {stats.hardBias} m, and by then the horizontal error is {stats.hardError} m.
+The second satellite's bias passes almost entirely into the position, because the other eight satellites have little redundancy with it, and the residuals barely change.
+
+A snapshot test has a second weakness, which a filter makes worse.
+A fused estimator does not test the fix; it tests each pseudorange's innovation against its prediction, with a gate like the one in [](chap:data-association).
+A fault that appears suddenly produces a large innovation and is rejected.
+A fault that grows slowly, as multipath does when a car drives along a building, produces small innovations at every step, and the filter, which trusts the measurement a little at every step, moves its estimate toward the faulty position.
+The prediction then agrees with the faulty measurement, and the innovations stay small.
+The filter has been walked off, and its covariance says that it is confident.
+
+Three defences are used, usually together.
+Testing the innovations of each satellite over a window rather than one epoch at a time catches a drift that is small at every step and persistent over many.
+Comparing the GNSS solution with a dead-reckoning prediction that has not been updated by GNSS for a while, from the IMU and the wheels, catches a drift that the fused estimate has absorbed, because the dead reckoning has not absorbed it.
+And exploiting what is known about the environment, such as a map of buildings or the low signal-to-noise ratio of reflected signals, lowers the weight of the satellites most likely to be reflected before any test is run.
+
+# Summary
+
+- A pseudorange is the range to a satellite plus the receiver's clock offset, which is a fourth unknown, plus errors, of which multipath and non-line-of-sight reception dominate on a road.
+- The least-squares fix has covariance $\sigma^2 (G^\T G)^\inv$, which depends only on the directions to the satellites; masking the low satellites, as a street does, degrades the horizontal position most.
+- The residuals are the projection of the errors onto the complement of the range of the geometry matrix, and their normalised sum of squares is $\chi^2_{n-4}$ without a fault and noncentral with one.
+- A fault on satellite $i$ moves the fix by a slope times the square root of the noncentrality the test sees; the protection level is the largest slope times the noncentrality that the test detects reliably.
+- With few satellites, a fault on a poorly checked satellite can move the fix by tens of metres before the residual test notices.
+  In a filter, a slowly growing fault passes every innovation gate; windowed tests and comparison with unaided dead reckoning catch it.
