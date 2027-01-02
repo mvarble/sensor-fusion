@@ -1,0 +1,153 @@
+---
+title: Evaluating a localizer
+summary: How a localizer is scored against a reference trajectory; the absolute trajectory error and when not to align before computing it, the relative pose error and why its tail matters more than its mean, errors in the vehicle's own frame, and what an imperfect reference does to a consistency test.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Lateral from './Lateral.svelte';
+	import Tail from './Tail.svelte';
+	import data from '$data/evaluation/compare.json';
+	import * as ateDef from './statements/ev-ate.md';
+	import * as rpeDef from './statements/ev-rpe.md';
+	import * as neesProp from './statements/ev-nees.md';
+
+	// The numbers the prose quotes, in centimetres unless noted.
+	const cm = (v) => (100 * v).toFixed(0);
+	const stats = {
+		length: data.length_km.toFixed(0),
+		ateSmooth: cm(data.ate_smooth),
+		ateJumpy: cm(data.ate_jumpy),
+		ateSmoothRaw: cm(data.ate_smooth_raw),
+		ateRotated: cm(data.ate_rotated),
+		ateRotatedRaw: data.ate_rotated_raw.toFixed(0),
+		p95Smooth: cm(data.p95_smooth),
+		p95Jumpy: cm(data.p95_jumpy),
+		p99Smooth: cm(data.p99_smooth),
+		p99Jumpy: cm(data.p99_jumpy),
+		maxSmooth: cm(data.max_smooth),
+		maxJumpy: cm(data.max_jumpy),
+		lat99Smooth: cm(data.lat99_smooth),
+		lat99Jumpy: cm(data.lat99_jumpy),
+	};
+</script>
+
+Each chapter of this book has scored its algorithms against the truth of a simulation.
+On a real vehicle there is no truth, only a *reference*: a trajectory from a better system, usually a GNSS receiver with real-time kinematic corrections fused with a navigation-grade IMU and smoothed after the drive.
+This chapter is about how an estimate is compared with such a reference, which numbers say something about whether the car can drive on the estimate, and how the comparison can mislead.
+
+The code is in `fusion/evaluation.py`.
+
+# The absolute trajectory error
+
+What single number says how far an estimated trajectory is from the reference?
+The natural one is the root mean square of the position errors, over every time of the drive.
+
+<Statement {...ateDef} />
+
+```python
+{fusion/evaluation.py#ate}
+```
+
+The alignment comes from the evaluation of odometry and SLAM, where the estimate starts in its own frame, at its own origin, and no one expects it to know where the reference's origin is [](cite:sturm2012).
+Without the alignment, the error of such an estimate would be dominated by the arbitrary choice of its first pose.
+The alignment is the closed-form Procrustes solution of [](chap:registration).
+
+A localizer on a map is a different case, and the alignment is then a mistake.
+It claims to know where the car is in the map's frame, and the planner will act on that claim; the alignment forgives exactly the error the planner cannot.
+The experiment drives three localizers along a route of {stats.length} km.
+The first has an error that wanders smoothly, an Ornstein–Uhlenbeck process of 30 cm per axis with a time constant of 30 s; the second is the subject of the next section; the third is the first in a map frame rotated by half a degree from the reference's, as when the map was built with a slightly wrong heading.
+
+```python
+{/code/examples/evaluation.py#route}
+```
+
+```python
+{/code/examples/evaluation.py#localizers}
+```
+
+The first localizer's aligned error is {stats.ateSmooth} cm and its unaligned error {stats.ateSmoothRaw} cm: even a localizer with no error of frame has part of its genuine error removed by the alignment, which fits its wandering.
+The third localizer's aligned error is {stats.ateRotated} cm, the same as the first's, and its unaligned error is {stats.ateRotatedRaw} m.
+Half a degree at several kilometres from the origin is tens of metres, and the aligned number hides all of it.
+Aligning is right for odometry; for localization, the unaligned error is the one that counts.
+
+# The relative pose error
+
+Does the absolute error say whether a car can be steered on the estimate?
+A controller cares less about where the car is than about whether the estimate moves the way the car moves: an estimate that is 30 cm off but holds that error steadily is easy to follow, while one that jumps by 30 cm in a tenth of a second asks the controller to swerve.
+The *relative* error measures that.
+
+<Statement {...rpeDef} />
+
+```python
+{fusion/evaluation.py#rpe}
+```
+
+KITTI's odometry benchmark reports the relative error over segments of 100 m to 800 m, as a percentage of the distance, because it evaluates drift [](cite:geiger2012).
+For a localizer, a short segment, here 10 m, measures smoothness instead.
+
+The second localizer of the experiment has an error of the same spread as the first, but it holds its error and then jumps to a new one, at the times of a Poisson process with a mean spacing of 15 s, as a localizer does each time it relocalizes against the map.
+
+<Lateral>
+
+The lateral error of two localizers over the first 200 s of the route: one whose error wanders smoothly, and one whose error of the same spread holds and then jumps.
+
+</Lateral>
+
+Their absolute errors are {stats.ateSmooth} cm and {stats.ateJumpy} cm, and the 99th percentiles of their lateral errors are {stats.lat99Smooth} cm and {stats.lat99Jumpy} cm.
+By every absolute number they are the same localizer.
+
+<Tail>
+
+The fraction of 10 m segments of the route whose relative pose error exceeds each value, for the two localizers.
+Both axes are logarithmic.
+
+</Tail>
+
+The relative errors are not the same, and which is worse depends on where in the distribution one looks.
+At the 95th percentile the relocalizing localizer looks better, {stats.p95Jumpy} cm against {stats.p95Smooth} cm, because most of its segments contain no jump and its error is then nearly constant.
+At the 99th percentile it is {stats.p99Jumpy} cm against {stats.p99Smooth} cm, and its worst segment is {stats.maxJumpy} cm against {stats.maxSmooth} cm.
+A jump every 15 s at 15 m/s touches one segment in twenty-two, so any summary below the 95th percentile misses the jumps entirely.
+The summary a controller needs is the tail: the rate at which the relative error exceeds what the controller tolerates.
+
+# Errors in the vehicle's frame
+
+Which direction of error matters?
+A car in a lane 3.7 m wide, 1.9 m across, has about 90 cm on each side; a lateral error of half of that is dangerous, while a longitudinal error of the same size is a stop line crossed a little late.
+A localizer's requirements are therefore stated separately for the lateral and longitudinal errors, and the errors are resolved in the reference vehicle's frame before they are summarized.
+
+```python
+{fusion/evaluation.py#body-errors}
+```
+
+The requirement is stated as a bound and a probability, a lateral error below some tens of centimetres in all but a small fraction of the time, and it is checked on the tail of the error, as in the protection levels of [](chap:gnss).
+A root mean square says almost nothing about a tail, as the last section showed.
+
+# Consistency against a reference
+
+Can the consistency tests of *State Estimation*, §13.2, be run on real data?
+The normalized error squared needs the true error, and a reference is not the truth.
+
+<Statement {...neesProp} />
+
+<Proof>
+
+The difference is $(\hat\bfx - x) - \bfg$, a sum of two independent errors of mean zero, so its covariance is $P + G$.
+The mean of a quadratic form $\bfe^\top A \, \bfe$ in an error of mean zero and covariance $C$ is $\tr(A \, C)$, and here $\tr\big(P^\inv (P + G)\big) = n + \tr(P^\inv G)$.
+
+</Proof>
+
+A localizer that claims 10 cm per axis, checked against a reference good to 5 cm per axis, has a mean normalized error of $1.25$ per dimension even when it is perfectly consistent, and a test that expects $1$ calls it overconfident.
+The opposite mistake is worse: a localizer tuned until its normalized error against the reference is $1$ per dimension claims a covariance that includes the reference's error, and is overconfident by exactly the reference's share.
+The correction is to test against $P + G$, with $G$ the covariance that the reference reports, and to choose a reference whose error is a small fraction of the estimator's, or else to give up the test in the directions where it is not.
+
+The test that needs no reference at all is the test of the innovations: the normalized innovation squared of each update, which should be chi-square with the measurement's dimension and independent from one update to the next.
+It says nothing about errors that the measurements cannot see, which are exactly the unobservable directions of *State Estimation*, §13.3.
+
+# Summary
+
+- For odometry, align the estimate to the reference before computing the absolute error; for localization in a map, do not, because the alignment removes the error of frame that the planner acts on.
+- The relative pose error over short segments measures what a controller feels, and its tail, not its mean or its 95th percentile, shows jumps.
+- Requirements are lateral and longitudinal, in the vehicle's frame, and stated as a bound exceeded with a given probability.
+- A consistency test against a reference must add the reference's covariance; the innovations give a test without a reference, but only in the directions the measurements see.
