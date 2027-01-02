@@ -8,6 +8,8 @@ parts:
       chapters: [registration, lidar-odometry, localization, lio]
     - title: Tracking
       chapters: [motion-models, data-association, multitarget]
+    - title: Time and calibration
+      chapters: [clocks]
 ---
 
 A vehicle that drives itself has to answer three questions many times a second.

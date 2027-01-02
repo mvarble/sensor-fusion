@@ -1,0 +1,172 @@
+---
+title: Clocks and timestamps
+summary: Why a fusion system needs every measurement on one clock, how a two-way exchange of timestamps measures the offset between two clocks and why asymmetric queues bias it, how NTP and PTP filter the exchanges, and how to stamp the messages of a sensor whose driver only sees them arrive.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Sync from './Sync.svelte';
+	import Jitter from './Jitter.svelte';
+	import sync from '$data/clocks/sync.json';
+	import jitter from '$data/clocks/jitter.json';
+	import * as clockDef from './statements/ck-clock.md';
+	import * as twoWay from './statements/ck-two-way.md';
+	import * as filterDef from './statements/ck-filter.md';
+	import * as dejitterDef from './statements/ck-dejitter.md';
+
+	// The numbers the prose quotes.
+	const stats = {
+		naiveMean: Math.abs(sync.naive_mean).toFixed(2),
+		naiveRms: sync.naive_rms.toFixed(2),
+		filteredRms: sync.filtered_rms.toFixed(2),
+		skew: sync.skew_ppm.toFixed(0),
+		arrivalStd: jitter.arrival_std.toFixed(1),
+		dejitteredStd: jitter.dejittered_std.toFixed(2),
+		latency: jitter.dejittered_mean.toFixed(0),
+	};
+</script>
+
+Every chapter so far has assumed that a measurement arrives with the time at which it was made.
+A vehicle has a dozen computers and sensors, each with its own oscillator, and none of them agrees with another unless something makes it.
+This chapter is about that something: how the clocks are brought together, how much they still disagree, and how a timestamp is put on a measurement whose sensor does not supply one.
+The constant delay that remains after all of this is the subject of the next part.
+
+The code is in `fusion/clocks.py`.
+
+# Why time matters
+
+How large a timing error can a fusion system tolerate?
+A car at 30 m/s moves 30 cm in 10 ms, so a radar detection stamped 10 ms late is placed 30 cm behind where the target was.
+A car turning at 0.5 rad/s rotates by 5 mrad in the same 10 ms, which at 60 m from the sensor is another 30 cm, now sideways.
+These are the size of the errors that [](chap:registration) works to remove, and the tracking gates of [](chap:data-association) are sized to errors of the same order.
+
+An error in time therefore becomes an error in space that grows with speed and with range.
+It is also invisible to the sensor's own noise model: a detection that is 30 cm off because of its timestamp looks exactly like one that is 30 cm off because of noise, except that it is off in the same direction every time the car moves in the same way.
+The budget on a production vehicle is a millisecond or less between the sensors used for fusion, and a microsecond for the clocks that stamp them.
+
+<Statement {...clockDef} />
+
+A quartz oscillator has a skew of tens of parts per million, which changes with temperature.
+At 20 ppm a clock drifts by 20 μs each second and by more than a millisecond each minute, so two free-running clocks that agree at start-up disagree beyond the budget within a minute.
+The offset must be measured, and measured again continually.
+
+# The two-way exchange
+
+How can one computer learn what another's clock reads, when every message between them takes an unknown time to arrive?
+A single message cannot separate the offset from the delay: a timestamp 5 ms ahead could be a clock 5 ms ahead, a message 5 ms slow, or any mixture.
+Two messages, one in each direction, can, provided the delays are equal.
+
+<Statement {...twoWay} />
+
+<Proof>
+
+The server receives the request $d_{\mathrm{out}}$ after it was sent, and its clock reads $\theta$ more than the client's, so $t_2 = t_1 + d_{\mathrm{out}} + \theta$.
+In the same way, the reply leaves the server at $t_3$ on its clock and arrives $d_{\mathrm{back}}$ later, read on the client's clock, so $t_4 = t_3 - \theta + d_{\mathrm{back}}$.
+Subtracting,
+
+$$
+	t_2 - t_1 = d_{\mathrm{out}} + \theta ,
+	\qquad
+	t_4 - t_3 = d_{\mathrm{back}} - \theta .
+$$
+
+The sum of the two lines is $\delta = d_{\mathrm{out}} + d_{\mathrm{back}}$, and half their difference is $\hat\theta = \theta + (d_{\mathrm{out}} - d_{\mathrm{back}})/2$.
+The bound follows because both delays are nonnegative, so their difference is at most their sum in absolute value.
+
+</Proof>
+
+This is the formula of both NTP [](cite:mills1991) and PTP [](cite:ieee1588), and the proposition says what is wrong with it.
+The error is half the asymmetry of the path, and nothing in the four timestamps reveals it.
+A cable that is longer in one direction than the other, a switch whose queue is full for the reply and empty for the request, or a network stack that takes longer to send than to receive, all bias the offset by half the difference, permanently.
+
+```python
+{fusion/clocks.py#two-way}
+```
+
+The experiment runs a server 20 ppm fast against the client, with an exchange every second.
+Each leg takes 100 μs on the wire plus a queuing delay drawn from an exponential distribution, of mean 0.2 ms for the request and 1 ms for the reply, as on a link where the server's replies share a queue with its sensor data.
+
+```python
+{/code/examples/clocks.py#exchanges}
+```
+
+Taken one exchange at a time, the offset is wrong by {stats.naiveRms} ms root-mean-square, and by {stats.naiveMean} ms on average: the asymmetry of the mean queues, halved, as the proposition predicts.
+
+# Filtering the exchanges
+
+How can the asymmetry be reduced when it cannot be measured?
+The proposition bounds the error by half the round trip, so an exchange that happened to meet empty queues in both directions has a small round trip and a small error.
+Queuing delays are nonnegative, and the smallest of many is close to zero.
+The exchanges of least delay are therefore the trustworthy ones, and the rest can be discarded.
+
+<Statement {...filterDef} />
+
+```python
+{fusion/clocks.py#clock-filter}
+```
+
+Fitting a line, not a constant, matters because the clock drifts between exchanges: 16 seconds at 20 ppm is 320 μs, more than the error that the filter is trying to remove.
+NTP's clock filter keeps the least-delay sample of the last eight and disciplines the clock's frequency with a phase-locked loop [](cite:mills1991); the line fit here is the same idea in its simplest form.
+
+<Sync>
+
+The error of the offset of a clock running 20 ppm fast, estimated from one two-way exchange a second whose reply waits in a longer queue than its request: from each exchange alone, and from a line fitted to the 4 least-delayed exchanges of the last 16.
+
+</Sync>
+
+The filter's error is {stats.filteredRms} ms root-mean-square, and it estimates the skew as {stats.skew} ppm against a true 20.
+What remains is the asymmetry of the fastest exchanges, which no filter can see.
+
+PTP gets to a microsecond and below by attacking the delays themselves rather than filtering them.
+It stamps each message in the network hardware as it crosses the wire, so the operating system's delays never enter; and switches that support it act as *transparent clocks*, adding the time each message spent in their queues to a correction field that the receiver subtracts.
+What remains is the asymmetry of the cable and of the hardware, which is fixed and can be calibrated once.
+The automotive profile gPTP, IEEE 802.1AS, restricts PTP to such hardware throughout, and is the usual choice on a vehicle's Ethernet.
+
+Finally, all of this agrees the vehicle's clocks with one another, not with the world.
+A GNSS receiver supplies the world: its pulse per second, a voltage edge aligned with the start of each GPS second to tens of nanoseconds, disciplines the master clock that the rest of the network follows.
+
+# Stamping on arrival
+
+What timestamp does a measurement get when the sensor sends none?
+Many sensors are synchronized as above: a lidar takes PTP or a pulse per second and stamps each point, and a camera is triggered by a pulse from the vehicle's clock, so its exposure time is known.
+Others send a message and let the computer that receives it decide when it happened, usually as the time the driver read it.
+
+That time is the true time plus the latency of the path, and the latency is not constant.
+A computer busy with other work reads the message when its scheduler lets it, a millisecond or ten later; the delay is always positive and its distribution has a long tail.
+A periodic sensor gives a way out: its messages are made on a regular grid, so their arrival times are the grid plus a delay, and the earliest arrivals show where the grid is.
+
+<Statement {...dejitterDef} />
+
+```python
+{fusion/clocks.py#dejitter}
+```
+
+The minimum over a window is the same idea as the least-delay filter: the smallest of many nonnegative delays is close to zero.
+A long window finds a smaller minimum, but the period must be known well: a period wrong by one part in a million moves the grid by a millionth of the window's length across it, a few microseconds for a window of a few seconds.
+In practice the period is estimated from the arrivals too, by a line fit to their lower envelope, as the clock filter fits the skew.
+
+The experiment runs a lidar at 10 Hz whose messages reach a busy computer 20 ms after each sweep, plus an exponential delay of mean 5 ms.
+
+```python
+{/code/examples/clocks.py#arrivals}
+```
+
+<Jitter>
+
+The error of the timestamps of a 10 Hz lidar when each message is stamped on arrival at a busy computer, and after the arrival times are de-jittered over windows of 50 messages.
+
+</Jitter>
+
+Stamped on arrival, the timestamps scatter with a standard deviation of {stats.arrivalStd} ms.
+De-jittered, they scatter by {stats.dejitteredStd} ms, and they are {stats.latency} ms late, every one of them.
+The de-jittering removed the variable part of the delay and left the constant part, which is the latency of the path from the sensor to the driver, and which no amount of timestamp processing can find.
+Finding it needs the motion: a lidar whose timestamps are 20 ms late disagrees with the IMU every time the car turns, by exactly the rotation of 20 ms.
+That is the temporal calibration of the next part.
+
+# Summary
+
+- A timing error becomes a position error proportional to speed and to range, and is correlated with the motion, so it passes every test designed for noise.
+- A two-way exchange measures a clock's offset to within half the asymmetry of the path, which its own timestamps cannot reveal.
+- Filtering the exchanges of least delay, and fitting the skew, reduces the asymmetry of queues; hardware timestamps and transparent clocks in PTP remove the queues altogether.
+- A periodic sensor's messages stamped on arrival can be de-jittered by the lower envelope of their arrivals on the grid of the period, which removes the variable delay and leaves the constant latency to calibration.
