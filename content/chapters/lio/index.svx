@@ -1,0 +1,162 @@
+---
+title: Lidar-inertial odometry
+summary: What an IMU adds to lidar odometry, deskewing a sweep with the IMU when the motion changes within it, loose and tight coupling, and how a filter that fuses a registration which merely copied the IMU's prediction counts the IMU twice and becomes confident and wrong.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Deskew from './Deskew.svelte';
+	import Tunnel from './Tunnel.svelte';
+	import deskewData from '$data/lio/deskew.json';
+	import tunnel from '$data/lio/tunnel.json';
+	import * as deskewDef from './statements/lio-deskew.md';
+	import * as couplingDef from './statements/lio-coupling.md';
+	import * as double from './statements/lio-double.md';
+
+	// The numbers the prose quotes.
+	const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
+	const exit = tunnel.time.findIndex((t) => t >= 45);
+	const stats = {
+		none: (100 * mean(deskewData['none'])).toFixed(0),
+		twist: (100 * mean(deskewData['constant twist'])).toFixed(0),
+		imu: (1000 * mean(deskewData['IMU'])).toFixed(0),
+		naiveError: Math.abs(tunnel.naive.error[exit]).toFixed(1),
+		naiveStd: (100 * tunnel.naive.std[exit]).toFixed(1),
+		awareError: Math.abs(tunnel.aware.error[exit]).toFixed(1),
+		awareStd: tunnel.aware.std[exit].toFixed(1),
+	};
+</script>
+
+[](chap:lidar-odometry) built lidar odometry from lidar alone, with a constant-velocity model to deskew each sweep and to predict the next pose.
+It works on a car that drives smoothly through a street full of structure.
+It fails when the motion changes within a sweep, because the constant-velocity model is then wrong, and when the structure runs out, because the registration then has nothing to register.
+An IMU fixes both, and most lidar odometry systems on vehicles use one.
+This chapter treats how the two sensors are combined, and the one way in which combining them can make the estimate worse than either.
+
+The code is in `fusion/lio.py`.
+
+# What the IMU adds
+
+An IMU contributes three things to lidar odometry.
+
+- It measures the motion within a sweep, at hundreds of samples per second, so each point can be placed with the pose the sensor had when it was measured, whatever the motion did in between.
+- It predicts the pose at the next sweep, with an error that depends on how long the prediction is, not on the structure of the scene, so the registration starts close to the answer.
+- It carries the estimate through stretches where the registration is degenerate, such as the tunnel of [](chap:localization), where the lidar constrains some directions and not others.
+
+In return, the lidar measures the pose, and so it calibrates the IMU: the gyro biases that [](chap:inertial) showed dominate dead reckoning become observable.
+
+# Deskewing with an IMU
+
+How wrong is the constant-velocity deskewing of [](chap:lidar-odometry), and how much better is the IMU?
+The constant twist is the motion of the previous sweep, so its error is the change of the motion from one sweep to the next.
+A car that steers through a slalom or drives over a rough road changes its angular velocity by tenths of a radian per second within a tenth of a second, and at tens of metres from the sensor that misplaces points by decimetres.
+
+<Statement {...deskewDef} />
+
+```python
+{fusion/lio.py#imu-deskew}
+```
+
+The rotation comes from the gyroscope alone, and over a tenth of a second its error is negligible: the angular random walk of [](chap:inertial) gives an attitude error of $N \sqrt{0.1 \,\text{s}}$, about two thousandths of a degree.
+The translation needs the velocity and gravity at the start of the sweep, and its error is dominated by the error of the velocity: a velocity wrong by $\delta v$ misplaces a point measured a time $\Delta t$ from the reference by $\delta v \, \Delta t$, at most $\delta v \, T / 2$ for a sweep of period $T$ deskewed to its middle.
+A gravity direction wrong by $\delta \theta$ adds an acceleration error of $\abs{g} \, \delta \theta$, which over half a sweep is a fraction of a millimetre for $\delta\theta$ of half a degree.
+
+The experiment drives a car down the street of the earlier chapters at 15 m/s, swerving with a heading that swings by 0.15 rad once a second, and pitching at 3 Hz as on a rough road.
+Its IMU follows the datasheet of [](chap:inertial), and the IMU deskewing starts from a velocity wrong by 0.1 m/s in each axis and a gravity direction wrong by half a degree.
+
+```python
+{/code/examples/lio.py#swerve}
+```
+
+```python
+{/code/examples/lio.py#deskew-compare}
+```
+
+<Deskew>
+
+For each sweep of a swerving, pitching car, the root-mean-square distance of the deskewed points from their exactly deskewed positions: without deskewing, deskewed with the constant twist of the previous sweep (its true value, so the best that constant-velocity deskewing can do), and deskewed with the IMU.
+
+</Deskew>
+
+Without deskewing, the points are misplaced by {stats.none} cm on average; with the constant twist, by {stats.twist} cm; with the IMU, by {stats.imu} mm.
+The constant twist helps, but the swerve and the pitch change within each sweep, and constant-velocity deskewing cannot follow them.
+The IMU can, and what remains is mostly the effect of the velocity error: 0.1 m/s over the few tens of milliseconds between a point's time and the reference, a few millimetres.
+
+The velocity and the gravity direction are not measured by the IMU; they are estimates of the state.
+So IMU deskewing cannot be done before the estimator runs, as a preprocessing of the sweep: it needs the estimator's current velocity and attitude, and it must be redone when they change.
+This is the first sense in which lidar and IMU are coupled.
+
+# Loose and tight coupling
+
+How is the registration combined with the IMU's prediction?
+
+<Statement {...couplingDef} />
+
+A loosely coupled estimator keeps the registration as a separate module that outputs a pose, and it is simple: the registration can be any of the algorithms of [](chap:registration), and the estimator is a pose filter like that of [](chap:localization) with an IMU in its prediction.
+LIO-SAM is of this kind in its structure [](cite:shan2020).
+It uses the IMU to deskew the sweep and to start the registration against a local map, and it adds the registered pose to a factor graph as a relative-pose factor, beside preintegrated IMU factors, satellite positions and loop closures.
+A tightly coupled estimator has no separate registration: the points are measurements of the state, and the estimator solves for the state that best explains them and the IMU together.
+FAST-LIO is of this kind [](cite:xu2021): an iterated extended Kalman filter whose update is the Gauss–Newton minimisation above, with thousands of point residuals per sweep, and with the sweep deskewed by propagating the IMU backward from its end.
+
+Tight coupling uses the information of each point in the directions it constrains and nowhere else.
+Loose coupling compresses the points into a pose and a covariance, and that covariance must say accurately how much the registration knows in each direction.
+The next section shows what happens when it does not.
+
+# Counting the IMU twice
+
+The registration of a loosely coupled estimator is started from the IMU's prediction.
+Is its result independent of that prediction?
+
+<Statement {...double} />
+
+<Proof>
+
+The update sets the estimate to $\hat x^- + k (z - \hat x^-)$, so its error is $\bfe^- + k (\bfe_z - \bfe^-)$, which is $(1 - k) \bfe^- + k \bfe_z$, and the variance of that sum is the stated expression.
+With $\bfe_z = \bfe^- + \bfn$ and $\bfn$ independent of variance $R$, the variance is $(1 - k)^2 P + k^2 (P + R) + 2 k (1 - k) P$, which is $P + k^2 R$.
+
+</Proof>
+
+The last case is not far-fetched.
+In a degenerate direction, the registration's cost does not change, and the result in that direction is wherever the optimiser started, which is the prediction; solution remapping in [](chap:localization) does exactly this on purpose.
+The registration's output then contains the IMU's prediction in that direction, and an estimator that fuses it as an independent measurement counts the IMU twice.
+It reports that its uncertainty has shrunk to less than the registration's noise, while its error is what the IMU alone would have given.
+
+Milder versions of the same correlation are everywhere.
+A registration started from the prediction settles in the basin of the minimum nearest to it, so its errors lean toward the prediction's.
+A sweep deskewed with the IMU's motion carries the IMU's velocity error into the points, and the registration turns it into a pose error correlated with the prediction's.
+
+The experiment drives a car through a tunnel, reduced to one dimension along the road: a filter predicts position and velocity with an accelerometer error of density 0.05 m/s²/√Hz, and corrects them at ten hertz with registrations of five centimetres.
+Outside the tunnel, the registration measures the position; inside, it returns the prediction plus its noise.
+One filter fuses every registration; the other knows from the information of the registration, as in [](chap:localization), that the registration measures nothing along a tunnel, and skips it there.
+
+```python
+{fusion/lio.py#double-count}
+```
+
+```python
+{/code/examples/lio.py#tunnel-run}
+```
+
+<Tunnel>
+
+The position error along the road, and the band of two claimed standard deviations, of a filter that fuses every registration (top) and one that skips the registrations where the geometry is degenerate (bottom), through thirty seconds of tunnel (shaded).
+
+</Tunnel>
+
+At the end of the tunnel, the filter that fused every registration is wrong by {stats.naiveError} m and claims a standard deviation of {stats.naiveStd} cm.
+Its error is that of dead reckoning, and its confidence is that of a registration in a street.
+The filter that skipped the degenerate registrations is wrong by {stats.awareError} m and claims {stats.awareStd} m, which is honest: it knows it is dead reckoning.
+Both recover at the tunnel's exit, but only the second would have accepted the first correct registration at the exit without suspicion; the first, with its covariance of centimetres, would reject a correction of metres at its innovation gate, and stay wrong.
+
+Three remedies are in use.
+Tight coupling avoids the problem by construction, because each point's residual enters the update once, with the information it actually carries.
+A loosely coupled estimator can use the registration's own information matrix, with its degenerate directions detected and zeroed, as the measurement's information, instead of a covariance that is inflated uniformly.
+And a factor graph that adds the registration as a relative-pose factor between keyframes, beside the IMU factor between the same keyframes that deskewed and started it, must inflate the registration's covariance in the directions the registration did not determine, or the IMU enters the graph twice there.
+
+# Summary
+
+- An IMU gives lidar odometry the motion within a sweep, a prediction of the next pose whose accuracy does not depend on the scene, and a way through degenerate geometry; the lidar calibrates the IMU's biases in return.
+- IMU deskewing integrates the IMU from the start of the sweep, with the velocity and gravity direction taken from the estimator; on a swerving, pitching car it places points to millimetres where constant-velocity deskewing errs by decimetres.
+- Loose coupling fuses a registered pose with a covariance; tight coupling makes each point a measurement and solves with the IMU's prior by an iterated Kalman filter or a factor graph.
+- A registration started from the IMU's prediction repeats that prediction in its degenerate directions; fused as independent, it makes the filter report the registration's accuracy while having the IMU's error, and then reject the correction that would fix it.

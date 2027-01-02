@@ -5,7 +5,7 @@ parts:
     - title: Sensors
       chapters: [frames, inertial, gnss, vehicle, perception]
     - title: Registration and localization
-      chapters: [registration, lidar-odometry, localization]
+      chapters: [registration, lidar-odometry, localization, lio]
     - title: Tracking
       chapters: [motion-models, data-association, multitarget]
 ---
