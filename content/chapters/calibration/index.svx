@@ -168,7 +168,7 @@ The Jacobian of the measurement with respect to $d$ is the Jacobian with respect
 This is the online form of what the slalom showed.
 
 The extrinsic enters as a pose composed with the body's pose in the measurement model, and the proposition on motion about one axis says which of its directions the filter learns; the others keep their prior covariance, which is the honest answer.
-A filter that is not given that prior, or that linearizes so that the unobservable directions appear observable, becomes confident about them; that failure, and its fix, is the subject of observability analysis.
+A filter that is not given that prior, or that linearizes so that the unobservable directions appear observable, becomes confident about them; that failure, and its fix by first-estimates Jacobians, are in *State Estimation*, §13.5 and §13.6.
 
 The offline alternative, used by tools such as Kalibr, writes the trajectory as a continuous-time spline, so that a measurement at any time, offset or not, is a function of the spline's coefficients, and solves for the trajectory, the extrinsics and the offsets together in one batch [](cite:furgale2013).
 
