@@ -1,0 +1,151 @@
+---
+title: Learned noise models
+summary: Replacing a fixed measurement covariance with one predicted from the measurement's context; training by the Gaussian likelihood and what it learns, checking a learned covariance by its coverage, what it gains in fusion, and how it fails outside its training data and with a noisy reference.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Coverage from './Coverage.svelte';
+	import coverage from '$data/learned/coverage.json';
+	import weighting from '$data/learned/weighting.json';
+	import * as nllDef from './statements/le-nll.md';
+	import * as minimizer from './statements/le-minimizer.md';
+
+	// The numbers the prose quotes.
+	const pct = (v) => (100 * v).toFixed(0);
+	const cm = (v) => (100 * v).toFixed(1);
+	const last = coverage.learned.length - 1;
+	const stats = {
+		fixedSigma: cm(coverage.fixed_sigma),
+		fixedClear: (100 * coverage.fixed_clear).toFixed(1),
+		fixedHidden: pct(coverage.fixed_hidden),
+		learnedClear: pct(coverage.learned_clear),
+		learnedHidden: pct(coverage.learned_hidden),
+		learnedFar: pct(coverage.learned[last]),
+		fixedFar: pct(coverage.fixed[last]),
+		fixedNear: pct(coverage.fixed[0]),
+		fixedEdge: pct(coverage.fixed[coverage.range.findIndex((r) => r > 57)]),
+		ratioFar: pct(coverage.ratio_far),
+		rmsEqual: cm(weighting.rms_equal),
+		rmsLearned: cm(weighting.rms_learned),
+		zRms: weighting.z_rms.toFixed(2),
+		trueNear: cm(weighting.true_near),
+		noisyNear: cm(weighting.noisy_near),
+	};
+</script>
+
+Every filter in this book has been given its measurement covariance: a number from a datasheet, or from a derivation like the stereo depth of [](chap:perception).
+A detector in a real perception stack does not come with a derivation.
+Its error depends on range, on occlusion, on weather, on what kind of object it is and on things no one has named, and a single covariance is too large for some detections and too small for others.
+The modern answer is to let a network predict the covariance from the same inputs that produced the detection, and train it against a reference.
+This chapter is about what such a network learns, how to check it, and the two ways it fails that matter most for fusion.
+
+The code is in `fusion/learned.py`.
+The network is written out in NumPy, with its gradient by hand, so that every step is visible; in practice it would be a few lines of PyTorch, whose `GaussianNLLLoss` is this loss written with the variance in place of its logarithm.
+
+# What a fixed covariance gets wrong
+
+What does a filter do with a detection whose covariance is wrong?
+If the covariance is too large, the filter ignores information it had, and its estimate is worse than it could be.
+If it is too small, the filter trusts a bad detection, moves its estimate too far, and reports a covariance that is too small too; the gates of [](chap:data-association) then reject the good detections that follow.
+A fixed covariance chosen to be right on average is too small exactly for the detections that are hardest, because those are the ones with the largest errors.
+
+The experiment's detector reports an object's lateral position with an error whose standard deviation grows with the square of the range and with the fraction of the object that is occluded, from 5 cm for a clear object at 5 m to more than a metre for an occluded one at 60 m.
+
+```python
+{/code/examples/learned.py#detector}
+```
+
+The fixed covariance that matches the errors of training data on average is {stats.fixedSigma} cm.
+Of clear detections, with less than a fifth occluded, it covers {stats.fixedClear}% inside its 95% interval, because it is far too large for them; of the mostly occluded ones, it covers {stats.fixedHidden}%.
+It is right on average and wrong everywhere.
+
+# Learning the covariance
+
+How does a network learn a variance when the data contain only errors, never variances?
+By the likelihood: if the error is Gaussian with the variance the network predicts, the probability of the observed errors is a function of the network's parameters, and maximizing it is the training.
+
+<Statement {...nllDef} />
+
+The network predicts the log-variance rather than the variance, so that its output can be any real number and the variance is always positive.
+
+```python
+{fusion/learned.py#network}
+```
+
+```python
+{fusion/learned.py#nll}
+```
+
+What the loss learns is the content of the next proposition, and it explains both the method's power and its main trap.
+
+<Statement {...minimizer} />
+
+<Proof>
+
+The derivative of $\frac12 \big( s + m \exp(-s) \big)$ with respect to $s$ is $\frac12 \big( 1 - m \exp(-s) \big)$, which is negative for $\exp(s) < m$ and positive for $\exp(s) > m$, so the minimum is at $\exp(s) = m$.
+With a reference error $\bfg$, the training error is $\bfe + \bfg$, whose second moment is $v + g$.
+
+</Proof>
+
+A network flexible enough to set $s$ separately at each value of the features therefore learns, at each value, the mean squared error there.
+It learns a variance without ever being shown one, because the squared error is an unbiased sample of it.
+
+```python
+{fusion/learned.py#train}
+```
+
+Trained on 20000 detections between 5 m and 60 m, the network covers {stats.learnedClear}% of the clear detections and {stats.learnedHidden}% of the occluded ones inside its 95% intervals: right for both.
+
+# Checking a learned covariance
+
+A network's loss going down does not show that its covariances are right, and a covariance that is wrong does not fail loudly.
+The check is *coverage*: on held-out data, the fraction of errors inside the interval the model claims should be the interval's probability, in every slice of the data that matters, not only overall.
+
+<Coverage>
+
+The fraction of a detector's errors inside the 95% interval that its noise model claims, by range, for a fixed noise matched to the training data and for a learned noise trained on detections out to 60 m.
+The shaded ranges are beyond the training data.
+
+</Coverage>
+
+Inside the training ranges, the learned model's coverage is within a point of 95% everywhere, and the fixed model's falls from {stats.fixedNear}% at the shortest ranges to {stats.fixedEdge}% at 60 m.
+
+Beyond the training data, the learned model degrades too, but slowly and without any sign: at 120 m it covers {stats.learnedFar}%, and its predicted standard deviation is {stats.ratioFar}% of the truth, while the fixed model covers {stats.fixedFar}%.
+A tanh network flattens outside the inputs it was trained on, and a variance that grows faster than linearly is underestimated by a flattening model.
+Nothing in the network's output says that its input was unusual; the fix is outside the network, a check that the features lie in the training support, with the covariance inflated or the detection refused when they do not.
+
+# What it gains in fusion
+
+How much better is a fused estimate with learned covariances?
+The inverse-variance weighted mean is the minimum-variance combination of independent measurements, and it needs the variances.
+With a fixed covariance, every detection gets the same weight.
+
+```python
+{/code/examples/learned.py#fusion}
+```
+
+Fusing eight detections of each object, the equally weighted mean is wrong by {stats.rmsEqual} cm root-mean-square, and the mean weighted by the learned variances by {stats.rmsLearned} cm.
+The fused estimate's error divided by its claimed standard deviation has a root mean square of {stats.zRms}, near the 1 of a consistent estimate, so the learned covariances are right not only one at a time but in combination.
+
+That last check depends on the errors being independent, which the experiment assumes and a real detector does not guarantee: two detections of one object in consecutive frames share its occlusion and its appearance, and their errors are correlated.
+Fusing them as independent counts their shared error twice, as the IMU was counted twice in [](chap:lio).
+
+# The reference's error
+
+What does the network learn when its reference is imperfect?
+The proposition says: the variance of the reference is added to every prediction.
+Trained against a reference with an error of 5 cm, the network predicts {stats.noisyNear} cm for a clear detection at 5 m, whose true error is {stats.trueNear} cm.
+
+For most detections the addition is small, but it is largest, relatively, for the best ones, and the best ones are where the fused estimate gets its accuracy.
+It is the same error as a consistency test against an imperfect reference in [](chap:evaluation), met from the other side: there, the test expected too little; here, the model predicts too much.
+The correction is to subtract the reference's variance, where it is known, or to train against a reference whose error is small compared with the measurement's.
+
+# Summary
+
+- A fixed covariance matched on average is too large for easy measurements and too small for hard ones, and the hard ones are where a filter's mistakes come from.
+- A network trained by the Gaussian negative log-likelihood learns, at each value of its features, the mean squared error there, which is the variance when the reference is exact.
+- A learned covariance is checked by coverage in each slice of the data that matters, not by its loss.
+- Outside its training data a learned covariance can be quietly too small; inputs must be checked against the training support.
+- The reference's own variance is learned as part of the measurement's, and correlated errors are not fixed by better variances.

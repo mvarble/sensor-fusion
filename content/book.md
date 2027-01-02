@@ -11,7 +11,7 @@ parts:
     - title: Time and calibration
       chapters: [clocks, calibration]
     - title: Evaluation and learning
-      chapters: [evaluation]
+      chapters: [evaluation, learned]
 ---
 
 A vehicle that drives itself has to answer three questions many times a second.
