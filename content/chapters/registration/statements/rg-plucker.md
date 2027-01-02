@@ -4,7 +4,7 @@ kind: proposition
 title: What a plane pins down
 ---
 
-At a pose $X = (R, t)$, let $m_i \defeq R^\T n_{\pi(i)}$ be the normal of the $i$-th correspondence expressed in the source frame.
+At a pose $x = (r, t)$, let $m_i \defeq r^\T n_{\pi(i)}$ be the normal of the $i$-th correspondence expressed in the source frame.
 The Gauss–Newton matrix of the point-to-plane cost in the coordinates $\tau = (\rho, \theta)$ of a right increment is
 
 $$

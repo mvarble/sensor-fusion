@@ -24,7 +24,7 @@ The third is the practice: how the algorithms that solve these problems behave o
 
 The reader is assumed to know the companion volume, or its equivalent, together with the coursework of a doctoral student in mathematics.
 Nothing from the companion volume is derived again.
-Where a result from it is used, it is cited by chapter and section, as in *State Estimation*, §11.4, and its notation is kept: uncertain quantities are bold, a function is never named by its argument, increments on a Lie group compose on the right, and a twist lists its translation before its rotation.
+Where a result from it is used, it is cited by chapter and section, as in *State Estimation*, §11.4, and its notation is kept, except that rotations and poses are written in lowercase: uncertain quantities are bold, a function is never named by its argument, increments on a Lie group compose on the right, and a twist lists its translation before its rotation.
 
 No knowledge of the sensors, of the engineering of autonomous vehicles or of its vocabulary is assumed.
 Every term of art is defined before it is used.
@@ -50,7 +50,7 @@ The chapters present so far are listed in the contents.
 
 ## Notation, in brief
 
-The conventions of the companion volume are kept throughout.
+The conventions of the companion volume are kept, with one change: rotations, poses and navigation states are elements of groups, not matrices, and are written in lowercase.
 A point is written $x$, an uncertain quantity $\bfx$, and its law $\mu_{\bfx}$.
-A pose of a frame $\mathrm{B}$ in a frame $\mathrm{A}$ is an element $X \in \SE(3)$ that carries coordinates in $\mathrm{B}$ to coordinates in $\mathrm{A}$, acting on a point $p$ by $X p \defeq R p + t$ for $X = (R, t)$.
-An increment $\tau = (\rho, \theta) \in \bbR^6$ acts by $X \oplus \tau \defeq X \Exp(\tau)$, which moves the frame by $\tau$ expressed in the frame itself.
+A pose of a frame $\mathrm{B}$ in a frame $\mathrm{A}$ is an element $x \in \SE(3)$ that carries coordinates in $\mathrm{B}$ to coordinates in $\mathrm{A}$, acting on a point $p$ by $x p \defeq r p + t$ for $x = (r, t)$.
+An increment $\tau = (\rho, \theta) \in \bbR^6$ acts by $x \oplus \tau \defeq x \Exp(\tau)$, which moves the frame by $\tau$ expressed in the frame itself.

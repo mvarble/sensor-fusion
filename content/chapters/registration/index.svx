@@ -40,7 +40,7 @@ They are not known, and the usual remedy, pairing each point with its nearest ne
 They did not.
 The variants of the iterative closest point algorithm differ in what they assume about the surfaces between the samples, and this chapter treats them in that light.
 
-The chapter uses the conventions of the companion volume for $\SE(3)$: a pose $X = (R, t)$ acts by $X p = R p + t$, and increments compose on the right, $X \oplus \tau = X \Exp(\tau)$ with $\tau = (\rho, \theta)$ (*State Estimation*, §17.2).
+The chapter uses the conventions of the companion volume for $\SE(3)$: a pose $x = (r, t)$ acts by $x p = r p + t$, and increments compose on the right, $x \oplus \tau = x \Exp(\tau)$ with $\tau = (\rho, \theta)$ (*State Estimation*, §17.2).
 The code is in `fusion/registration.py`, and the experiments register two scans of a simulated street.
 
 # Alignment with known correspondences
@@ -52,22 +52,22 @@ What pose of the source frame in the target frame best explains the pairs?
 <Statement {...known} />
 
 The probabilistic reading is the usual one.
-If the target points are exact and each source point is measured with independent isotropic Gaussian noise, $X p_i - q_i$ is that noise rotated by $R$, so it is still isotropic, and the registration problem is maximum likelihood.
+If the target points are exact and each source point is measured with independent isotropic Gaussian noise, $x p_i - q_i$ is that noise rotated by $r$, so it is still isotropic, and the registration problem is maximum likelihood.
 Nonisotropic noise would change the weights to matrices, which is where the later sections of this chapter go.
 
 ## Eliminating the translation
 
-For a fixed rotation $R$, the cost is a convex quadratic in $t$.
+For a fixed rotation $r$, the cost is a convex quadratic in $t$.
 Setting its gradient to zero,
 
 $$
-	\sum_{i=1}^n w_i (R p_i + t - q_i) = 0 ,
+	\sum_{i=1}^n w_i (r p_i + t - q_i) = 0 ,
 $$
 
 so with the weighted centroids $\bar p \defeq \sum_i w_i p_i$ and $\bar q \defeq \sum_i w_i q_i$, the optimal translation is
 
 $$
-	t^\star(R) = \bar q - R \bar p . @tag(rg-translation)
+	t^\star(r) = \bar q - r \bar p . @tag(rg-translation)
 $$
 
 The best rigid motion carries the centroid of the source onto the centroid of the target.
@@ -75,15 +75,15 @@ Substituting [](eq:rg-translation) and writing $p_i' \defeq p_i - \bar p$ and $q
 
 $$
 	\begin{aligned}
-	\sum_i w_i \norm{R p_i' - q_i'}^2
-	&= \sum_i w_i \big( \norm{p_i'}^2 + \norm{q_i'}^2 \big) - 2 \sum_i w_i \, q_i'^\T R p_i' \\
-	&= \text{const} - 2 \tr(R^\T M), \qquad M \defeq \sum_i w_i \, q_i' p_i'^\T .
+	\sum_i w_i \norm{r p_i' - q_i'}^2
+	&= \sum_i w_i \big( \norm{p_i'}^2 + \norm{q_i'}^2 \big) - 2 \sum_i w_i \, q_i'^\T r p_i' \\
+	&= \text{const} - 2 \tr(r^\T M), \qquad M \defeq \sum_i w_i \, q_i' p_i'^\T .
 	\end{aligned}
 $$
 
-The first step used $\norm{R p'} = \norm{p'}$.
-The second used the cyclic property of the trace, which turns $q'^\T R p'$ into $\tr(R^\T q' p'^\T)$.
-Minimising the cost is therefore the same as maximising $\tr(R^\T M)$, the Frobenius inner product of $R$ with the *cross-covariance* $M$ of the two point sets, over rotations.
+The first step used $\norm{r p'} = \norm{p'}$.
+The second used the cyclic property of the trace, which turns $q'^\T r p'$ into $\tr(r^\T q' p'^\T)$.
+Minimising the cost is therefore the same as maximising $\tr(r^\T M)$, the Frobenius inner product of $r$ with the *cross-covariance* $M$ of the two point sets, over rotations.
 This is the *orthogonal Procrustes problem* restricted to proper rotations, and it has a closed form.
 
 ## The optimal rotation
@@ -95,13 +95,13 @@ This is the *orthogonal Procrustes problem* restricted to proper rotations, and 
 Substituting the decomposition and using the cyclic property of the trace,
 
 $$
-	\tr(R^\T M) = \tr(R^\T U S V^\T) = \tr(Z S), \qquad Z \defeq V^\T R^\T U .
+	\tr(r^\T M) = \tr(r^\T U S V^\T) = \tr(Z S), \qquad Z \defeq V^\T r^\T U .
 $$
 
-As $R$ ranges over $\SO(3)$, $Z$ ranges over the orthogonal matrices whose determinant is $\det(V) \det(U)$, that is $\det(U V^\T)$.
+As $r$ ranges over $\SO(3)$, $Z$ ranges over the orthogonal matrices whose determinant is $\det(V) \det(U)$, that is $\det(U V^\T)$.
 The objective is $\sum_k s_k z_{kk}$.
 
-If $\det(U V^\T) = 1$, then $Z \in \SO(3)$ and every $z_{kk} \le 1$, so the objective is at most $s_1 + s_2 + s_3$, with equality at $Z = I$, that is $R = U V^\T$.
+If $\det(U V^\T) = 1$, then $Z \in \SO(3)$ and every $z_{kk} \le 1$, so the objective is at most $s_1 + s_2 + s_3$, with equality at $Z = I$, that is $r = U V^\T$.
 If moreover $s_1, s_2 > 0$, equality forces $z_{11}$ and $z_{22}$ to equal $1$, hence $Z = \diag(1, 1, \pm 1)$, and $\det Z = 1$ leaves $Z = I$.
 
 If $\det(U V^\T) = -1$, write $Z = W D$ with $W \in \SO(3)$.
@@ -114,7 +114,7 @@ $$
 $$
 
 The first inequality holds because $\sum_k c_k a_k^2$ is an average of the $c_k$, the largest of which is $s_1$, and the second because $s_2 \ge s_3$.
-Equality holds at $W = I$, that is $Z = D$ and $R = U D V^\T$.
+Equality holds at $W = I$, that is $Z = D$ and $r = U D V^\T$.
 If $s_2 > s_3$, the second inequality is strict unless $\cos\varphi = 1$, that is unless $W = I$, so the maximiser is unique.
 
 </Proof>
@@ -137,9 +137,9 @@ The next result makes this quantitative, and its pattern, information about the 
 
 <Proof>
 
-The residual of the $i$-th point after a right increment is $e_i(\tau) = (X \oplus \tau) p_i - q_i$, whose Jacobian at $\tau = 0$ is computed below, in [](eq:rg-jacobian), as $J_i = R \, [I \;\, {-p_i^\wedge}]$.
-Its noise is $R$ times an isotropic Gaussian, so the information is $\sigma^{-2} \sum_i J_i^\T J_i$.
-Using $R^\T R = I$ and $(p^\wedge)^\T = -p^\wedge$,
+The residual of the $i$-th point after a right increment is $e_i(\tau) = (x \oplus \tau) p_i - q_i$, whose Jacobian at $\tau = 0$ is computed below, in [](eq:rg-jacobian), as $J_i = r \, [I \;\, {-p_i^\wedge}]$.
+Its noise is $r$ times an isotropic Gaussian, so the information is $\sigma^{-2} \sum_i J_i^\T J_i$.
+Using $r^\T r = I$ and $(p^\wedge)^\T = -p^\wedge$,
 
 $$
 	J_i^\T J_i = \begin{bmatrix} I & -p_i^\wedge \\ p_i^\wedge & -p_i^\wedge p_i^\wedge \end{bmatrix} .
@@ -193,13 +193,13 @@ The two steps minimise one cost, alternately in the correspondences and in the p
 <Proof>
 
 Let $K = K_k$ and $\pi = \pi_k$.
-For $i \in K$, the $i$-th term of $F(X_k)$ is $\norm{X_k p_i - q_{\pi(i)}}^2$, since $q_{\pi(i)}$ is the nearest target point and lies within $d$.
+For $i \in K$, the $i$-th term of $F(x_k)$ is $\norm{x_k p_i - q_{\pi(i)}}^2$, since $q_{\pi(i)}$ is the nearest target point and lies within $d$.
 For $i \notin K$, the nearest target point lies at distance at least $d$, so the term is $d^2$.
-The pose $X_{k+1}$ minimises $\sum_{i \in K} \norm{X p_i - q_{\pi(i)}}^2$ over $X$, and each term of $F(X_{k+1})$ is at most the corresponding term with the old correspondent, or at most $d^2$.
+The pose $x_{k+1}$ minimises $\sum_{i \in K} \norm{x p_i - q_{\pi(i)}}^2$ over $x$, and each term of $F(x_{k+1})$ is at most the corresponding term with the old correspondent, or at most $d^2$.
 Hence
 
 $$
-	F(X_{k+1}) \le \sum_{i \in K} \norm{X_{k+1} p_i - q_{\pi(i)}}^2 + \abs{K^c} \, d^2 \le \sum_{i \in K} \norm{X_k p_i - q_{\pi(i)}}^2 + \abs{K^c} \, d^2 = F(X_k) .
+	F(x_{k+1}) \le \sum_{i \in K} \norm{x_{k+1} p_i - q_{\pi(i)}}^2 + \abs{K^c} \, d^2 \le \sum_{i \in K} \norm{x_k p_i - q_{\pi(i)}}^2 + \abs{K^c} \, d^2 = F(x_k) .
 $$
 
 A nonincreasing sequence bounded below by zero converges.
@@ -222,7 +222,7 @@ The source scan is reduced to one point per cube of side $0.5$ m, a *voxel filte
 {/code/examples/registration.py#setup}
 ```
 
-The figure shows point-to-point ICP, and its variant of the next section, at work on these two scans from the initial guess $X_0 = I$.
+The figure shows point-to-point ICP, and its variant of the next section, at work on these two scans from the initial guess $x_0 = I$.
 
 <TopView>
 
@@ -282,13 +282,13 @@ The sign of such a normal is arbitrary, which is harmless, since the cost square
 
 ## The Gauss–Newton step
 
-Unlike the point-to-point cost, the point-to-plane cost has no closed-form minimiser, because the rotation enters each residual through the product $n^\T R p$, not through an inner product with a single matrix.
+Unlike the point-to-point cost, the point-to-plane cost has no closed-form minimiser, because the rotation enters each residual through the product $n^\T r p$, not through an inner product with a single matrix.
 It is minimised by Gauss–Newton on $\SE(3)$, one step per association (*State Estimation*, §19.1).
 The step needs the Jacobian of a transformed point with respect to a right increment.
 With $\Exp(\tau) = (\Exp(\theta), V(\theta) \rho)$,
 
 $$
-	(X \oplus \tau) \, p = R \big( \Exp(\theta) p + V(\theta) \rho \big) + t .
+	(x \oplus \tau) \, p = r \big( \Exp(\theta) p + V(\theta) \rho \big) + t .
 $$
 
 At $\tau = 0$, $V(0) = I$, and to first order in $\theta$
@@ -300,21 +300,21 @@ $$
 so
 
 $$
-	\frac{\partial \, (X \oplus \tau) \, p}{\partial \tau} \bigg|_{\tau = 0} = R \, [I \;\, {-p^\wedge}] . @tag(rg-jacobian)
+	\frac{\partial \, (x \oplus \tau) \, p}{\partial \tau} \bigg|_{\tau = 0} = r \, [I \;\, {-p^\wedge}] . @tag(rg-jacobian)
 $$
 
 ```python
 {fusion/registration.py#point-jacobian}
 ```
 
-The residual of a pair is $e_i = n_i^\T (X p_i - q_i)$, writing $n_i$ and $q_i$ for the normal and point of its correspondent, and its Jacobian is $a_i^\T \defeq n_i^\T R \, [I \;\, {-p_i^\wedge}]$.
+The residual of a pair is $e_i = n_i^\T (x p_i - q_i)$, writing $n_i$ and $q_i$ for the normal and point of its correspondent, and its Jacobian is $a_i^\T \defeq n_i^\T r \, [I \;\, {-p_i^\wedge}]$.
 The Gauss–Newton step $\delta$ solves the normal equations
 
 $$
 	\Big( \sum_i a_i a_i^\T \Big) \delta = - \sum_i a_i e_i ,
 $$
 
-and the pose is updated to $X \oplus \delta$.
+and the pose is updated to $x \oplus \delta$.
 The code forms the signed distances and the rows $a_i^\T$, solves, and updates.
 
 ```python
@@ -329,7 +329,7 @@ The rows $a_i$ have a geometric meaning, which explains both why point-to-plane 
 
 <Proof>
 
-With $m \defeq R^\T n$, the row is $n^\T R \, [I \;\, {-p^\wedge}] = [m^\T \;\, {-m^\T p^\wedge}]$.
+With $m \defeq r^\T n$, the row is $n^\T r \, [I \;\, {-p^\wedge}] = [m^\T \;\, {-m^\T p^\wedge}]$.
 Because $p^\wedge$ is skew-symmetric, $-m^\T p^\wedge$ is the transpose of $p^\wedge m$, which is $p \times m$.
 The kernel of $\sum_i a_i a_i^\T$ is the common kernel of the rows.
 Finally, by the cyclic symmetry of the triple product,
@@ -347,7 +347,7 @@ A motion that moves every point within its own plane is invisible.
 On the street this is a real limitation, and it is the one that matters for localization.
 The ground has normals along $z$, and the facades on both sides have normals along $\pm y$.
 Neither measures a translation along the street, $\rho = (1, 0, 0)$.
-Only the ends of buildings, the gaps between them and the poles have normals with a component along $x$, and the estimate along the street is only as good as those few points.
+Only the ends of buildings, the gaps between them and the poles have normals with a component along the street, and the estimate along the street is only as good as those few points.
 In a tunnel, or on a road between two long walls, there are none, and the translation along the road is not observable from the geometry at all.
 The rows $a_i$ are the input to the degeneracy tests of localization, which look at the eigenvalues of $H$ rather than hoping that it is well conditioned.
 
@@ -379,9 +379,9 @@ Each covariance is a thin disc aligned with the local surface, so a pair of poin
 {fusion/registration.py#gicp-covariance}
 ```
 
-The weight of a pair depends on the rotation through $R C^p_i R^\T$.
+The weight of a pair depends on the rotation through $r C^p_i r^\T$.
 The implementation here, like most, holds the weights fixed within each Gauss–Newton step and recomputes them at the next association, which makes each step a weighted linear least-squares problem.
-With the residual $e_i = q_{\pi(i)} - X p_i$, the Jacobian is $-R \, [I \;\, {-p_i^\wedge}]$ by [](eq:rg-jacobian).
+With the residual $e_i = q_{\pi(i)} - x p_i$, the Jacobian is $-r \, [I \;\, {-p_i^\wedge}]$ by [](eq:rg-jacobian).
 
 ```python
 {fusion/registration.py#gicp}
@@ -464,7 +464,7 @@ Its choices are a good checklist for any registration pipeline.
 - ICP alternates nearest-neighbour association with alignment.
   It monotonically decreases a truncated quadratic cost, of which the correspondence distance is the truncation, and converges to a local minimum.
 - Point-to-point ICP treats the target samples as the surface, which biases it on lidar data, whose samples are arranged around the sensor.
-- Point-to-plane ICP, minimised by Gauss–Newton with the Jacobian $R \, [I \;\, {-p^\wedge}]$, lets points slide along surfaces.
+- Point-to-plane ICP, minimised by Gauss–Newton with the Jacobian $r \, [I \;\, {-p^\wedge}]$, lets points slide along surfaces.
   Each correspondence measures the motion of its point along its normal, so the directions that no normal sees are unobservable.
 - GICP models both scans by local Gaussians and contains point-to-point and point-to-plane ICP as limits.
   NDT models the target by a grid of Gaussians, trading the nearest-neighbour search for a smaller basin, which a coarse-to-fine schedule recovers.

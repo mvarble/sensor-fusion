@@ -9,5 +9,5 @@ The pair $(p_i, q_i)$ is a *correspondence*: the two points are measurements of 
 The *registration problem with known correspondences* is to find
 
 $$
-	\hat X \in \argmin_{X \in \SE(3)} \; \sum_{i=1}^n w_i \norm{X p_i - q_i}^2 .
+	\hat x \in \argmin_{x \in \SE(3)} \; \sum_{i=1}^n w_i \norm{x p_i - q_i}^2 .
 $$

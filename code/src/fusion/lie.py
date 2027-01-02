@@ -2,7 +2,7 @@
 
 The conventions are those of the companion volume *State Estimation*: a twist
 is ``tau = (rho, theta)``, translation first, and increments compose on the
-right, ``X (+) tau = X @ exp(tau)``.
+right, ``x (+) tau = x @ exp(tau)``.
 """
 
 import numpy as np
@@ -49,7 +49,7 @@ def log_so3(r):
 
 
 def _v_matrix(theta):
-    """The block V(theta) of exp on SE(3): exp(tau) = [[R, V rho], [0, 1]]."""
+    """The block V(theta) of exp on SE(3): exp(tau) = [[r, V rho], [0, 1]]."""
     angle = np.linalg.norm(theta)
     k = hat(theta)
     if angle < _EPS:

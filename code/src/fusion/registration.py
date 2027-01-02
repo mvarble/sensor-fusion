@@ -105,7 +105,7 @@ def normals(q, neighbours=10):
 # ANCHOR: point-jacobian
 def point_jacobian(x, p):
     """The Jacobians of ``tau -> (x (+) tau) p_i`` at ``tau = 0``, one 3x6
-    block per point: ``[R, -R hat(p_i)]``."""
+    block per point: ``[r, -r hat(p_i)]``."""
     r = x[:3, :3]
     hats = np.zeros((len(p), 3, 3))
     hats[:, 0, 1], hats[:, 0, 2], hats[:, 1, 2] = -p[:, 2], p[:, 1], -p[:, 0]
@@ -150,7 +150,7 @@ def plane_covariances(points, neighbours=10, epsilon=1e-3):
 # ANCHOR: gicp
 def gicp(p, q, x0, cp=None, cq=None, max_distance=1.0, iterations=50, tolerance=1e-6):
     """Generalized ICP (Segal, Haehnel and Thrun): each pair's residual is
-    weighted by the inverse of ``cq_j + R cp_i R^T``."""
+    weighted by the inverse of ``cq_j + r cp_i r^T``."""
     cp = plane_covariances(p) if cp is None else cp
     cq = plane_covariances(q) if cq is None else cq
     tree = cKDTree(q)

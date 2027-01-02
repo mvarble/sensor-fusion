@@ -150,8 +150,8 @@ The filter here is its simplest form: a pose with a right error, predicted by co
 
 <Statement {...filterDef} />
 
-The prediction transports the covariance by the adjoint of the inverse increment, because an error on the right of $\hat X$ becomes, after the increment, the error $U^\inv \Exp(\bfe) U = \Exp(\Ad_{U^\inv} \bfe)$ on the right of $\hat X U$.
-The update treats the innovation $Z \ominus \hat X$ as a linear measurement of the error, which it is to first order.
+The prediction transports the covariance by the adjoint of the inverse increment, because an error on the right of $\hat x$ becomes, after the increment, the error $u^\inv \Exp(\bfe) u = \Exp(\Ad_{u^\inv} \bfe)$ on the right of $\hat x u$.
+The update treats the innovation $z \ominus \hat x$ as a linear measurement of the error, which it is to first order.
 
 ```python
 {fusion/localization.py#adjoint}
@@ -166,7 +166,7 @@ In a degenerate direction, $R$ does not exist, and forming it from a nearly sing
 The safe form of the update is the information form,
 
 $$
-	P^{+ \inv} = P^\inv + H , \qquad \hat X^+ = \hat X \oplus P^+ H \, y ,
+	P^{+ \inv} = P^\inv + H , \qquad \hat x^+ = \hat x \oplus P^+ H \, y ,
 $$
 
 which needs no inverse of $H$ and in which a direction with no information adds nothing (*State Estimation*, §8.3).

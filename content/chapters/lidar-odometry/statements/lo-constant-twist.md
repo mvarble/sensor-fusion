@@ -4,7 +4,7 @@ kind: definition
 title: Constant-twist deskewing
 ---
 
-Let $\xi \in \bbR^6$ be the twist of the sensor's motion over one sweep period, so that the motion is modelled by $X(t_{\mathrm{ref}})^\inv X(t) = \Exp\big( (t - t_{\mathrm{ref}}) \, \xi / T \big)$.
+Let $\xi \in \bbR^6$ be the twist of the sensor's motion over one sweep period, so that the motion is modelled by $x(t_{\mathrm{ref}})^\inv x(t) = \Exp\big( (t - t_{\mathrm{ref}}) \, \xi / T \big)$.
 *Constant-twist deskewing* replaces each $p_k$ by
 
 $$

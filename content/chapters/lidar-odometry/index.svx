@@ -70,7 +70,7 @@ The natural unit is the *sweep*, one revolution.
 
 <Statement {...sweep} />
 
-Deskewing needs the pose at every firing time, or at least the relative pose $X(t_{\mathrm{ref}})^\inv X(t_k)$.
+Deskewing needs the pose at every firing time, or at least the relative pose $x(t_{\mathrm{ref}})^\inv x(t_k)$.
 How large is the correction?
 Over one sweep at speed $v$, the sensor moves $v T$, which at 20 m/s and $T = 0.1$ s is two metres.
 A point measured at the end of the sweep is misplaced by the whole of that distance relative to a point measured at its start.
@@ -115,9 +115,9 @@ Along any one direction, it interpolates the position linearly between the ends 
 
 <Proof>
 
-For fixed $t \in (0, T)$, the function $g(u) \defeq x(u) - \ell(u) - \kappa \, u (u - T)$, with $\kappa$ chosen so that $g(t) = 0$, vanishes at $0$, $t$ and $T$.
-By Rolle's theorem applied twice, $g''(\xi) = 0$ for some $\xi$, that is $x''(\xi) = 2 \kappa$.
-So $x(t) - \ell(t) = \tfrac{1}{2} x''(\xi) \, t (t - T)$, and the bound follows, the product $t (T - t)$ being largest at $t = T / 2$.
+For fixed $t \in (0, T)$, the function $g(u) \defeq f(u) - \ell(u) - \kappa \, u (u - T)$, with $\kappa$ chosen so that $g(t) = 0$, vanishes at $0$, $t$ and $T$.
+By Rolle's theorem applied twice, $g''(\xi) = 0$ for some $\xi$, that is $f''(\xi) = 2 \kappa$.
+So $f(t) - \ell(t) = \tfrac{1}{2} f''(\xi) \, t (t - T)$, and the bound follows, the product $t (T - t)$ being largest at $t = T / 2$.
 
 </Proof>
 
@@ -215,8 +215,8 @@ The twist of the next sweep is predicted from the two latest estimates, so an er
 
 <Proof>
 
-Let $v$ be the true motion per sweep in the given direction, and let $\hat x_k$ and $x_k$ be the estimated and true positions, so that $e_k = \hat x_k - x_k$ and $x_k - x_{k-1} = v$.
-The twist used for sweep $k$ is $\hat x_{k-1} - \hat x_{k-2}$, whose error is $d_k = e_{k-1} - e_{k-2}$.
+Let $v$ be the true motion per sweep in the given direction, and let $\hat y_k$ and $y_k$ be the estimated and true positions, so that $e_k = \hat y_k - y_k$ and $y_k - y_{k-1} = v$.
+The twist used for sweep $k$ is $\hat y_{k-1} - \hat y_{k-2}$, whose error is $d_k = e_{k-1} - e_{k-2}$.
 By hypothesis $e_k = -c \, d_k$, which is the recurrence.
 Its characteristic polynomial is $\lambda^2 + c \lambda - c$, and every solution tends to zero if and only if both roots lie in the open unit disc.
 By the Schur–Cohn criterion for a quadratic $\lambda^2 + a_1 \lambda + a_0$, this holds if and only if $\abs{a_0} < 1$ and $\abs{a_1} < 1 + a_0$, here $\abs{c} < 1$ and $\abs{c} < 1 - c$.
