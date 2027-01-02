@@ -1,0 +1,157 @@
+---
+title: Wheels and the motion of a car
+summary: The kinematics of a car and what its wheels measure, the constraints of rolling and of standing still used as measurements, and a filter that learns its wheel scale factor and gyro bias from satellite positions, but only while the car moves.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Drive from './Drive.svelte';
+	import drive from '$data/vehicle/drive.json';
+	import * as bicycleDef from './statements/vh-bicycle.md';
+	import * as constraintsDef from './statements/vh-constraints.md';
+	import * as observability from './statements/vh-observability.md';
+
+	// The numbers the prose quotes, at times in seconds.
+	const row = (run, t, i) => drive[run].std[drive.time.findIndex((s) => s >= t)][i];
+	const stats = {
+		heading5: row('without', 5, 0).toFixed(1),
+		heading29: row('without', 29, 0).toFixed(1),
+		scale29: row('without', 29, 1).toFixed(2),
+		bias29: row('without', 29, 2).toFixed(2),
+		headingStop: row('without', 48, 0).toFixed(2),
+		headingEndWithout: row('without', 79, 0).toFixed(2),
+		headingEndWith: row('with', 79, 0).toFixed(2),
+		biasEndWithout: row('without', 79, 2).toFixed(3),
+		biasEndWith: row('with', 79, 2).toFixed(3),
+		scaleEnd: row('without', 119, 1).toFixed(2),
+	};
+</script>
+
+A car is not a free body.
+Its wheels roll on the road, its rear wheels cannot move sideways, and when it stops, it stops completely.
+These facts are information, and an estimator that uses them is much better than one that treats the car as a rigid body that happens to be carrying an IMU.
+This chapter collects what the wheels measure and what the way a car moves implies, and then builds a small filter to show which of the car's parameters can be learned from satellite positions, and when.
+
+The code is in `fusion/vehicle.py`.
+
+# How a car moves
+
+What is the simplest model of a car's motion that is still right?
+At the speeds and lateral accelerations of ordinary driving, the tyres roll where they point, and the motion of the whole car is then fixed by its speed and its steering angle.
+
+<Statement {...bicycleDef} />
+
+The choice of the rear axle as the reference point is what makes the model simple.
+Every point of the car moves on a circle about the same instantaneous centre of rotation, which lies on the line of the rear axle, so only at the rear axle does the velocity point straight ahead.
+At a lidar mounted over the front axle, the velocity in a turn has a lateral component, and a motion model written for the lidar's frame must include it, through the lever arm of [](chap:frames).
+
+The model fails when the tyres slip.
+A tyre generates lateral force by deforming, which means its contact patch moves at a small angle, the *slip angle*, to the direction in which the wheel points.
+At low lateral accelerations the slip angles are small and the kinematic model holds; in hard cornering, on ice, or under hard braking, they are not, and a *dynamic* model with tyre forces is needed.
+For localization, the kinematic model is used as a soft constraint, with a noise that covers the slip it neglects, rather than as a hard one.
+
+# What the wheels measure
+
+Each wheel carries an encoder that counts a fixed number of ticks per revolution.
+The speed of a wheel is its rate of ticks times the distance per tick, which is $2 \pi$ times the tyre's rolling radius divided by the number of ticks.
+The rolling radius is not known exactly.
+It changes with the tyre's pressure, its load, its temperature and its wear, by amounts of the order of a percent, and it is different for each tyre.
+So the wheel speed is measured up to a *scale factor*, close to one, that drifts slowly and must be estimated.
+
+Two wheels on the same axle, a track width $W$ apart, also give the yaw rate, $\dot \psi = (v_{\mathrm{right}} - v_{\mathrm{left}}) / W$.
+This is how a car's odometry worked before gyroscopes were cheap, and it is still a useful check on the gyroscope, but it is sensitive to the difference of the two scale factors: a difference of 0.5% at 20 m/s, with a track width of 1.6 m, is a yaw rate of 0.06 rad/s, several degrees per second.
+A gyroscope does much better, and the wheels are best used for speed.
+
+Wheels also lie.
+A driven wheel spins faster than the car moves when it accelerates, a braked wheel slower, and on a slippery road by a lot.
+The vehicle's own controllers detect wheel slip for the anti-lock brakes, and a fusion system should read their flags and down-weight the wheels when they are set.
+
+# Constraints as measurements
+
+What does the car's motion say that no sensor measures?
+
+<Statement {...constraintsDef} />
+
+Each of these turns a weakness of inertial navigation into a measurement.
+[](chap:inertial) showed that dead reckoning's error grows fastest through the tilt, which rotates gravity into the horizontal and makes a velocity error that grows without bound.
+The non-holonomic constraint measures the lateral and vertical velocity directly, as zero, at every IMU sample, so the velocity error in those directions cannot grow, and the tilt that would have caused it becomes observable.
+A ZUPT does the same for all three components when the car stops, which it does often in a city.
+A ZARU measures the gyro biases directly.
+
+The constraints hold at a point, the centre of the rear axle, and the IMU is rarely there.
+Applied at the IMU, the non-holonomic constraint must subtract the lever-arm velocity $\omega \times \ell$, with $\ell$ the offset from the rear axle to the IMU in the body frame, or it will fight the gyroscope in every turn.
+Knowing that the car is at rest is itself an estimate: wheel speeds of zero are a good sign, but a car at a standstill on a ferry or in a car wash is not at rest in the map, and a stationary detector that also checks the IMU's specific force for vibration is safer.
+
+# What can be learned, and when
+
+A vehicle's estimator uses the wheels and the gyroscope to propagate its state between the measurements of other sensors.
+How well does it learn the wheels' scale factor and the gyro's bias, which it needs to propagate well?
+A planar filter is enough to see the answer: its state is the position, the heading, the scale factor $s$ and the gyro bias $b$, it is propagated by the measured wheel speed and yaw rate, and it is corrected by satellite positions.
+
+```python
+{fusion/vehicle.py#predict}
+```
+
+```python
+{fusion/vehicle.py#update}
+```
+
+The satellite positions do not measure the heading, the scale or the bias.
+The heading and the scale are visible in how the positions move: the direction of the track is the heading, and the distance travelled per unit of measured wheel rotation is the scale.
+The bias is visible in how the track curves, against what the gyroscope says.
+All of this needs motion.
+
+<Statement {...observability} />
+
+<Proof>
+
+The first derivatives are $\dot x = s \tilde v \cos \psi$ and $\dot y = s \tilde v \sin \psi$, with gradients $(0, 0, -s \tilde v \sin \psi, \tilde v \cos \psi, 0)$ and $(0, 0, s \tilde v \cos \psi, \tilde v \sin \psi, 0)$.
+The second derivatives are $\ddot x = -s \tilde v \sin\psi \, (\tilde \omega - b)$ and $\ddot y = s \tilde v \cos\psi \, (\tilde \omega - b)$, whose gradients have the entries $s \tilde v \sin \psi$ and $-s \tilde v \cos \psi$ in the column of $b$.
+If $\tilde v \ne 0$, the rows of the position give $x$ and $y$, the $2 \times 2$ block of the first derivatives in the columns of $\psi$ and $s$ has determinant $-s \tilde v^2 \ne 0$, and one of the two entries in the column of $b$ is nonzero, so the rank is five.
+If $\tilde v = 0$, every row but those of the position vanishes.
+
+</Proof>
+
+```python
+{fusion/vehicle.py#observability}
+```
+
+The proposition is local and about the noise-free system, but it predicts what a filter does.
+The experiment drives a car straight for thirty seconds, through a turn, to a stop, stands still for thirty seconds, and drives off, with a gyro bias of 0.3°/s, tyres 2% larger than assumed, and satellite positions once a second with an error of a metre and a half.
+The filter starts with the heading wrong by 8° and uncertain by 10°.
+It is run twice: once using the gyroscope as it is at rest, and once adding a zero angular rate update whenever the wheels are still.
+
+```python
+{/code/examples/vehicle.py#route}
+```
+
+```python
+{/code/examples/vehicle.py#run}
+```
+
+<Drive>
+
+The filter's standard deviations of the heading, the wheel scale factor and the gyro bias, over a drive with a turn (light shading) and a stop (dark shading), without the zero angular rate update (solid) and with it (dashed).
+
+</Drive>
+
+While the car drives, everything is learned.
+After five seconds the heading is known to {stats.heading5}°, and after thirty, still driving straight, to {stats.heading29}°, with the scale factor known to {stats.scale29}% and the bias to {stats.bias29}°/s.
+The bias is learned on a straight road because a biased gyroscope makes the integrated heading turn while the satellite track stays straight, and the discrepancy is the bias.
+
+When the car stops, learning stops.
+Without the update at rest, the heading's standard deviation grows from {stats.headingStop}° to {stats.headingEndWithout}° in thirty seconds, because the filter integrates the gyroscope, with its remaining bias uncertainty and its noise, and nothing checks it.
+With the update, the bias is measured directly, its uncertainty at the end of the stop is {stats.biasEndWith}°/s instead of {stats.biasEndWithout}°/s, and the heading grows only to {stats.headingEndWith}°.
+The scale factor, which nothing measures at rest, is frozen, and it resumes its convergence, to {stats.scaleEnd}% at the end, when the car moves again.
+
+The two lessons are general.
+An estimator's parameters are learned only under the motions that make them observable, so a calibration that runs online must know which parameters the current motion excites and update only those.
+And a car at rest is not a car with no information: a stop is the best moment to measure the gyro biases, at no cost.
+
+# Summary
+
+- At the centre of the rear axle, a car's velocity points straight ahead; the kinematic bicycle model, with speed and steering angle, describes its motion while the tyres do not slip.
+- Wheel encoders measure speed up to a scale factor that varies by about a percent with the tyres' pressure, load and wear, and that must be estimated.
+- The non-holonomic constraint, the zero-velocity update and the zero angular rate update are pseudo-measurements that bound the errors of inertial navigation in the directions they constrain; they hold at the rear axle and must be moved to the IMU through the lever arm.
+- With satellite positions, the heading, the wheel scale factor and the gyro bias are observable while the car moves and unobservable while it stands still; a zero angular rate update at rest recovers the bias.
