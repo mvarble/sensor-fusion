@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial import cKDTree
 
-from .lie import exp_so3, hat, ominus, oplus, pose, transform
+from .lie import adjoint, exp_so3, hat, ominus, oplus, pose, transform
 from .registration import correspond, point_jacobian
 
 
@@ -51,16 +51,6 @@ def remap(delta, h, threshold, length=10.0):
 # ANCHOR_END: degeneracy
 
 
-# ANCHOR: adjoint
-def adjoint(x):
-    """The adjoint of the pose ``x`` on twists ``(rho, theta)``."""
-    r, t = x[:3, :3], x[:3, 3]
-    a = np.zeros((6, 6))
-    a[:3, :3] = r
-    a[:3, 3:] = hat(t) @ r
-    a[3:, 3:] = r
-    return a
-# ANCHOR_END: adjoint
 
 
 # ANCHOR: pose-filter

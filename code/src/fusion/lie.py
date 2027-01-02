@@ -101,6 +101,18 @@ def transform(x, points):
 # ANCHOR_END: se3
 
 
+# ANCHOR: adjoint
+def adjoint(x):
+    """The adjoint of the pose ``x`` on twists ``(rho, theta)``."""
+    r, t = x[:3, :3], x[:3, 3]
+    a = np.zeros((6, 6))
+    a[:3, :3] = r
+    a[:3, 3:] = hat(t) @ r
+    a[3:, 3:] = r
+    return a
+# ANCHOR_END: adjoint
+
+
 def yaw(angle):
     """A rotation about the z axis."""
     return exp_so3(np.array([0.0, 0.0, angle]))

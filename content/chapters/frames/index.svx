@@ -1,0 +1,234 @@
+---
+title: Frames and time
+summary: The frames of a vehicle and the poses between them, how uncertainty moves from one frame to another, the Earth's coordinates and where a flat map stops being flat, and what a timestamp means and costs when it is wrong.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Banana from './Banana.svelte';
+	import banana from '$data/frames/banana.json';
+	import curvature from '$data/frames/curvature.json';
+	import * as framesDef from './statements/fr-frames.md';
+	import * as uncertain from './statements/fr-uncertain.md';
+	import * as geodeticDef from './statements/fr-geodetic.md';
+	import * as offset from './statements/fr-offset.md';
+
+	// The numbers the prose quotes.
+	const cm = (v) => (100 * v).toFixed(1);
+	const stats = {
+		inside2: Math.round(100 * banana.cases[0].inside),
+		inside15: Math.round(100 * banana.cases[1].inside),
+		drop100: (1000 * curvature.drop[0]).toFixed(1),
+		drop1k: cm(curvature.drop[1]),
+		drop10k: curvature.drop[2].toFixed(1),
+	};
+</script>
+
+Every measurement in a vehicle is made in some frame, at some time, and every estimate is a claim about some frame at some time.
+Most failures of a fusion system that are not failures of its algorithms are failures of bookkeeping: a measurement placed in the wrong frame, a rotation applied the wrong way round, a timestamp read from the wrong clock.
+This chapter sets up the bookkeeping.
+
+It defines the frames of a vehicle and the poses between them, and shows how the uncertainty of one pose moves into another when they are composed.
+It then ties the vehicle's frames to the Earth, and measures how far a flat local map departs from the curved surface.
+It ends with time: which clocks there are, what a timestamp is supposed to mean, and what a wrong one costs.
+
+Poses are elements of $\SE(3)$ and are written in lowercase, $x = (r, t)$ with rotation $r$ and translation $t$, acting on points by $x p = r p + t$.
+Increments compose on the right, $x \oplus \tau = x \Exp(\tau)$, with $\tau = (\rho, \theta)$, as in the companion volume (*State Estimation*, §17.2).
+The code is in `fusion/frames.py` and `fusion/lie.py`.
+
+# The frames of a vehicle
+
+Which frames does a vehicle need?
+At least one fixed to the Earth, one fixed to the vehicle, and one for each sensor.
+Less obviously, it needs two frames fixed to the Earth, because there are two incompatible things that a position estimate can be asked to do.
+
+<Statement {...framesDef} />
+
+Why two Earth-fixed frames?
+A controller that keeps the car in its lane integrates velocities and differences positions over fractions of a second, and a jump of half a metre in the position it is given, because a correction from the map arrived, looks to it like a violent manoeuvre.
+A planner that follows a route needs a position that does not drift over kilometres.
+The odometry frame serves the first and the map frame the second.
+The estimator publishes the vehicle's pose in the odometry frame, which is smooth, and the pose of the odometry frame in the map frame, $x_{\mathrm{map}, \mathrm{odom}}$, which absorbs the corrections.
+The pose in the map is their composition, and a correction moves $x_{\mathrm{map}, \mathrm{odom}}$ without disturbing anything expressed in the odometry frame.
+The Robot Operating System fixes this arrangement as a convention, with frames named `map`, `odom` and `base_link`, and many vehicle stacks follow it.
+
+The subscripts are read from left to right as "of the second in the first", and they cancel in a composition, $x_{ab} \, x_{bc} = x_{ac}$.
+A point measured by a lidar, $p_{\mathrm{lidar}}$, is placed in the map by
+
+$$
+	p_{\mathrm{map}} = x_{\mathrm{map}, \mathrm{odom}} \, x_{\mathrm{odom}, \mathrm{body}} \, x_{\mathrm{body}, \mathrm{lidar}} \, p_{\mathrm{lidar}} ,
+$$
+
+and every factor is an estimate with its own uncertainty.
+
+# Uncertain poses
+
+How uncertain is the point?
+Each pose in the chain is uncertain, and the chain multiplies them.
+The companion volume represents an uncertain pose by a right error, $\bfx = \hat x \oplus \bfe$ with $\bfe$ a Gaussian increment (*State Estimation*, §19.3), and the question is what happens to the errors under composition and inversion.
+
+<Statement {...uncertain} />
+
+<Proof>
+
+The adjoint is defined by $x \Exp(\tau) x^\inv = \Exp(\Ad_x \tau)$.
+For the composition,
+
+$$
+	\hat x_{ab} \Exp(\bfe_{ab}) \, \hat x_{bc} \Exp(\bfe_{bc})
+	= \hat x_{ab} \hat x_{bc} \, \big( \hat x_{bc}^\inv \Exp(\bfe_{ab}) \hat x_{bc} \big) \Exp(\bfe_{bc})
+	= \hat x_{ab} \hat x_{bc} \Exp\big( \Ad_{\hat x_{bc}^\inv} \bfe_{ab} \big) \Exp(\bfe_{bc}) .
+$$
+
+By the Baker–Campbell–Hausdorff formula, the product of the last two exponentials is $\Exp(\Ad_{\hat x_{bc}^\inv} \bfe_{ab} + \bfe_{bc})$ up to terms of second order in the errors.
+The sum of independent Gaussians has the stated covariance.
+For the inverse,
+
+$$
+	\big( \hat x_{ab} \Exp(\bfe_{ab}) \big)^\inv = \Exp(-\bfe_{ab}) \, \hat x_{ab}^\inv = \hat x_{ab}^\inv \Exp\big( {-\Ad_{\hat x_{ab}}} \bfe_{ab} \big) ,
+$$
+
+exactly, and $-\Ad_{\hat x_{ab}} \bfe_{ab}$ has the stated covariance.
+
+</Proof>
+
+```python
+{fusion/lie.py#adjoint}
+```
+
+```python
+{fusion/frames.py#uncertain}
+```
+
+The adjoint of a pose $(r, t)$ has $r$ in both diagonal blocks and $t^\wedge r$ in the block that maps rotation errors to translation errors.
+That block is the *lever arm*: a rotation error of $\theta$ at one end of a chain becomes a translation error of $\theta \times t$ at the other.
+A heading error of one degree in the vehicle's pose moves a point thirty metres ahead by half a metre sideways, and an error of a tenth of a degree in a lidar's extrinsic calibration moves the points of a building a hundred metres away by seventeen centimetres.
+Rotation errors, not translation errors, dominate the error budget of anything seen at a distance.
+
+## Where first order fails
+
+The proposition is a linearisation, and its accuracy depends on the size of the rotation errors.
+The experiment places a point thirty metres ahead of a car whose position is known to twenty centimetres and whose heading is uncertain, samples the car's pose, and compares the samples of the point's position with the first-order covariance.
+
+```python
+{/code/examples/frames.py#banana}
+```
+
+<Banana>
+
+Samples of the map position of a point thirty metres ahead of a car (blue), and the 95% ellipse of the first-order covariance (red), with forward up and lateral across.
+The car's position is uncertain by 20 cm and its heading by 2° (left) or 15° (right).
+
+</Banana>
+
+With a heading uncertain by 2°, {stats.inside2}% of the samples lie inside the 95% ellipse, as they should.
+With 15°, only {stats.inside15}% do.
+The samples lie on an arc of the circle of radius thirty metres about the car, a *banana*, and the ellipse, which is tangent to the arc at its centre, is a poor description of it.
+It is narrow in the forward direction, where the car's position is known to twenty centimetres, and it misses the ends of the arc, which curve back toward the car by metres.
+
+The Gaussian is not wrong about the pose.
+The error is Gaussian in the exponential coordinates of the pose, where the samples were drawn, and the ellipse is wrong only about the point, because the map from the pose's error to the point's position is curved.
+This is why a filter for a vehicle keeps its errors in the Lie algebra of the pose rather than in the coordinates of the points it sees, and why a heading uncertainty of more than a few degrees, at start-up before any heading has been observed, needs more than a single Gaussian.
+
+# The Earth
+
+Where is the map frame?
+For a vehicle that never leaves a city, it can be any frame fixed to the ground.
+For one that uses satellite navigation, whose positions are given on the Earth's ellipsoid, or that must use maps made by others, the map frame has to be tied to the Earth's standard coordinates.
+
+<Statement {...geodeticDef} />
+
+```python
+{fusion/frames.py#wgs84}
+```
+
+```python
+{fusion/frames.py#enu}
+```
+
+A vehicle stack usually chooses one ENU frame for a region, at an origin near its centre, and treats it as the map frame.
+It is a flat frame for a curved Earth.
+How large is the error?
+
+Consider a point on the ellipsoid at a distance $d$ from the origin along the surface.
+It lies below the origin's tangent plane by about $d^2 / (2 R)$, for $R$ the radius of curvature, about 6400 km.
+
+```python
+{/code/examples/frames.py#curvature}
+```
+
+At 45° latitude, the exact drop computed by the code is {stats.drop100} mm at 100 m, {stats.drop1k} cm at 1 km and {stats.drop10k} m at 10 km.
+Within a kilometre, the curvature is below the noise of a lidar, and a flat map is exact for every practical purpose.
+At ten kilometres, the ground is metres below the plane of the map, and the map's "up" differs from the local vertical by $d / R$, about 0.09°.
+
+The second effect matters more than the first.
+An inertial sensor measures the specific force relative to the local vertical, and an estimator that subtracts gravity along the map's $z$ axis, ten kilometres from the origin, leaves an uncompensated horizontal acceleration of $g \sin(0.09°) \approx 0.015$ m/s², which integrates to three quarters of a metre of position error in ten seconds.
+Estimators that cover a large region either move the origin of their local frame as the vehicle travels, or work in ECEF, where gravity is computed at each position, and express their outputs in a local frame only at the end.
+
+# Time
+
+A measurement is a claim about the world at an instant.
+Which instant, and on which clock?
+
+## Clocks
+
+A vehicle has several clocks, and they disagree.
+
+- Each computer's *system clock* gives wall-clock time, usually UTC, disciplined by a network protocol.
+  It can jump, forward or backward, when it is corrected.
+- Each computer also has a *monotonic clock*, which counts from an arbitrary origin and never jumps, but is not related to any other computer's.
+- A satellite navigation receiver knows *GPS time*, a continuous time scale kept by the satellites' atomic clocks, and outputs a *pulse per second*, an electrical edge at the start of each of its seconds.
+- Each sensor has an internal clock, of its own quality, that stamps its data.
+
+The standard time scales differ by whole seconds.
+International atomic time, TAI, is continuous.
+UTC is TAI adjusted by *leap seconds* to stay close to the Earth's rotation, and has been 37 s behind TAI since the start of 2017.
+GPS time is continuous and was set equal to UTC in 1980, so it is 19 s behind TAI and 18 s ahead of UTC.
+An estimator that fuses a receiver's GPS time with a computer's UTC without this correction places every satellite measurement eighteen seconds away from the data it is fused with.
+
+The offset between two clocks is not constant either.
+A clock's oscillator runs fast or slow by some parts per million, and the rate changes with temperature, so two free-running clocks drift apart by microseconds to milliseconds per second.
+Keeping the clocks of a vehicle synchronised, and estimating the offsets that remain, is the subject of a later chapter.
+Here the question is what an offset costs.
+
+## What a timestamp means
+
+What instant does a timestamp name?
+For a camera, it might be the start of the exposure, its middle, or the moment the image arrived at the computer, tens of milliseconds later.
+For a rolling-shutter camera, each row is exposed at a different time.
+For a spinning lidar, it might be the start of the sweep, its end, or its arrival, and each point has its own time within the sweep, which [](chap:lidar-odometry) showed must be used.
+A sensor's documentation says which, and the stamping code must agree with it; disagreements of half an exposure or a whole sweep are common.
+
+The safest convention is to stamp each measurement with the time of the physical event it measures, on a clock synchronised to the others, as close to the hardware as possible.
+The time at which the data arrived at the computer includes transport and scheduling delays, which vary from message to message.
+
+## The cost of an error
+
+<Statement {...offset} />
+
+<Proof>
+
+By Taylor's theorem, $x(s + \delta) = x(s) \big( I + \delta (v, \omega)^\wedge \big) + O(\delta^2)$, so $x(s + \delta) \, p - x(s) \, p = \delta \, r(s) (\omega \times p + v) + O(\delta^2)$, the twist $(v, \omega)^\wedge$ acting on the homogeneous point $p$ as $\omega \times p + v$.
+
+</Proof>
+
+The error has two parts, and both are large at the speeds of a road.
+At 30 m/s, a timestamp error of 10 ms displaces every point by 30 cm along the direction of travel.
+While turning at 0.5 rad/s, the same error displaces a point 50 m to the side by 25 cm, because the rotation term grows with range.
+An estimator cannot tell either displacement from a real one, and it absorbs them into its estimate: as a bias in the fused position when the offset is between a sensor and the vehicle's pose, or as an apparent motion of the world when it is between two sensors that are compared, such as a lidar and a camera whose projections disagree more on turns than on straights.
+
+That asymmetry is also how offsets are found: the error is proportional to the velocity and the angular rate, so it is observable only when the vehicle moves, and it is separated from a spatial error, such as a wrong extrinsic calibration, by how it changes with the motion.
+Estimating both together is the subject of the chapter on calibration.
+
+# Summary
+
+- A vehicle has a map frame, which does not drift but may jump, an odometry frame, which is continuous but drifts, a body frame, and a frame for each sensor.
+  The pose of $b$ in $a$ is written $x_{ab}$, and subscripts cancel in a composition.
+- To first order, the right error of a composition is $\Ad_{\hat x_{bc}^\inv} \bfe_{ab} + \bfe_{bc}$, and that of an inverse is $-\Ad_{\hat x_{ab}} \bfe_{ab}$.
+  The lever-arm block of the adjoint turns rotation errors into translation errors that grow with distance.
+- The first-order covariance of a point seen from an uncertain pose is accurate for heading errors of a few degrees and fails, into a banana, for large ones.
+- A flat ENU map is exact within a kilometre; at ten kilometres, the ground is metres below it and its vertical is tilted by about 0.09°, enough to bias inertial navigation.
+- GPS time is 18 s ahead of UTC; system clocks jump and oscillators drift.
+  A timestamp should name the physical event it measures, on a synchronised clock.
+- A timestamp error $\delta$ displaces a point by $\delta (v + \omega \times p)$, about 30 cm for 10 ms at highway speed, and the rotational part grows with range.

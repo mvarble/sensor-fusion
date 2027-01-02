@@ -154,7 +154,7 @@ The prediction transports the covariance by the adjoint of the inverse increment
 The update treats the innovation $z \ominus \hat x$ as a linear measurement of the error, which it is to first order.
 
 ```python
-{fusion/localization.py#adjoint}
+{fusion/lie.py#adjoint}
 ```
 
 ```python

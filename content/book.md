@@ -2,6 +2,8 @@
 title: Sensor Fusion
 subtitle: Localization, tracking and calibration for autonomous vehicles, with the code that runs them
 parts:
+    - title: Sensors
+      chapters: [frames]
     - title: Registration and localization
       chapters: [registration, lidar-odometry, localization]
     - title: Tracking
