@@ -1,0 +1,332 @@
+---
+title: Tracking many targets
+summary: Scoring and confirming tracks with a sequential test, multiple hypothesis tracking with ranked assignments, and the probability hypothesis density filter, which tracks a set of targets without deciding which detection is whose.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import MhtSwaps from './MhtSwaps.svelte';
+	import Cardinality from './Cardinality.svelte';
+	import swaps from '$data/multitarget/mht_swaps.json';
+	import road from '$data/multitarget/phd_road.json';
+	import * as scoreDef from './statements/mt-score.md';
+	import * as sprt from './statements/mt-sprt.md';
+	import * as hypothesisDef from './statements/mt-hypothesis.md';
+	import * as children from './statements/mt-children.md';
+	import * as murtyDef from './statements/mt-murty.md';
+	import * as phdDef from './statements/mt-phd.md';
+	import * as phdFilter from './statements/mt-phd-filter.md';
+	import * as gmphd from './statements/mt-gmphd.md';
+	import * as ospaDef from './statements/mt-ospa.md';
+
+	// The numbers the prose quotes. Crossing angles are 2, 5, 10 and 20 degrees.
+	const pct = (v) => Math.round(100 * v);
+	const at = (name, k) => pct(swaps[name][k]);
+	const stats = {
+		looseNow10: at('q = 1.0, 0 scans', 2),
+		looseLate10: at('q = 1.0, 15 scans', 2),
+		tightNow10: at('q = 0.1, 0 scans', 2),
+		tightLate10: at('q = 0.1, 15 scans', 2),
+		tightNow5: at('q = 0.1, 0 scans', 1),
+		tightLate5: at('q = 0.1, 15 scans', 1),
+		under: pct(road.under),
+		over: pct(road.over),
+		ospa: road.ospa.toFixed(1),
+	};
+</script>
+
+The previous chapter associated detections with tracks one scan at a time, and its tracks were given.
+A tracker on a road has to do more.
+It has to decide when a run of detections is a new target and when it is clutter, when a target has gone, and, when two targets come close, which of them is which after they part.
+This chapter treats the three ideas that the trackers of practice are built from.
+
+The first is to score a track by the likelihood ratio of its history, and to confirm or delete it by a sequential test on the score.
+The second is to defer association decisions until later scans resolve them, which is multiple hypothesis tracking.
+The third is to give up on deciding which detection belongs to which target at all, and to track the set of targets as a whole, which is the probability hypothesis density filter.
+
+The code is in `fusion/multitarget.py`, and the experiments reuse the crossing targets of the previous chapter.
+
+# Confirming and deleting tracks
+
+When should a tentative track become a confirmed one?
+The $M$-of-$N$ rule of the previous chapter counts hits and ignores how well they fit.
+A run of detections that lie exactly where a moving target would put them is stronger evidence than a run that barely passes the gates, and the likelihood ratio of the two hypotheses, target or clutter, measures that.
+
+<Statement {...scoreDef} />
+
+Under $H_1$, a hit has density $P_D \, g_j$, and a miss has probability $1 - P_D$.
+Under $H_0$, a detection is a point of clutter, with density $\lambda$, and a scan without one is counted as no evidence either way, which is accurate when the gate is small compared with the spacing of the clutter.
+The ratio of the two is the score's increment.
+A hit adds $\log (P_D / \lambda)$, which is large where clutter is sparse, minus half the squared Mahalanobis distance and half the log-determinant of $2 \pi S$, the same quantities as the cost of a pairing in global nearest neighbour.
+A miss adds $\log(1 - P_D)$, which is strongly negative when the sensor rarely misses.
+
+```python
+{fusion/multitarget.py#score}
+```
+
+The score is a log-likelihood ratio observed one scan at a time, and the natural rule for deciding between two hypotheses from such a sequence is Wald's sequential probability ratio test [](cite:wald1945).
+It stops at the first scan at which the evidence is strong enough either way.
+
+<Statement {...sprt} />
+
+<Proof>
+
+Write $\Lambda_k \defeq e^{L_k}$, which is the density of $\rmP_1$ with respect to $\rmP_0$ on the σ-algebra $\scrF_k$ of the detections up to scan $k$, assumed positive wherever either law is.
+The event $E_k$ of confirmation at scan $k$ lies in $\scrF_k$, and $\Lambda_k \ge A$ on it, so
+
+$$
+	\rmP_0(E_k) = \EE_1\big[ \Lambda_k^\inv ; E_k \big] \le \frac{1}{A} \, \rmP_1(E_k) .
+$$
+
+Summing over $k$, since $\tau$ is finite almost surely,
+
+$$
+	\rmP_0(\text{confirmed}) = \EE_1\big[ \Lambda_\tau^\inv ; \text{confirmed} \big] \le \frac{1}{A} \, \rmP_1(\text{confirmed}) .
+$$
+
+In the same way, $\Lambda_k \le B$ on the event of deletion at scan $k$, so $\rmP_1(\text{deleted}) \le B \, \rmP_0(\text{deleted})$.
+With Wald's thresholds, write $\alpha' \defeq \rmP_0(\text{confirmed})$ and $\beta' \defeq \rmP_1(\text{deleted})$.
+The first inequality gives $\alpha' \le (1 - \beta') \, \alpha / (1 - \beta) \le \alpha / (1 - \beta)$, and the second gives $\beta' \le (1 - \alpha') \, \beta / (1 - \alpha) \le \beta / (1 - \alpha)$.
+
+</Proof>
+
+The inequalities are loose only by the overshoot of the score past the threshold at the stopping scan, which is small when each scan adds little evidence.
+So the two thresholds are set directly from the error rates wanted.
+A false track confirmed once in ten thousand tentative tracks, $\alpha = 10^{-4}$, with one target in a hundred lost before confirmation, $\beta = 10^{-2}$, gives thresholds of about $-4.6$ and $9.2$ on the score.
+
+The test is not only for births.
+A confirmed track keeps its score, for instance as a sum over a window of recent scans so that old evidence does not keep a departed target alive, and is deleted when the score falls below a threshold set the same way.
+The score also ranks tracks against each other, which is how the next section uses it.
+
+# Multiple hypothesis tracking
+
+Global nearest neighbour commits to one association at every scan.
+In the crossing experiment of the previous chapter, that commitment is made exactly when the detections cannot tell the targets apart.
+What if the tracker kept both answers until the targets had separated, and chose then?
+
+<Statement {...hypothesisDef} />
+
+Keeping every global hypothesis is impossible, because each scan multiplies their number by the number of association events, and the events of a scan with $n$ tracks and $n$ detections already number more than $n!$.
+The method is to keep the few of largest weight [](cite:reid1979).
+That needs the children of each hypothesis in order of weight, without enumerating them all, and the assignment formulation of the previous chapter supplies it.
+
+<Statement {...children} />
+
+<Proof>
+
+A one-to-one assignment $\sigma$ of the rows with finite cost sends each track $t$ either to a detection in its gate or to column $m + t$, the only other finite entry in its row.
+Distinct tracks go to distinct detections, so the assignments of finite cost are exactly the association events, and $\sum_t c_{t \sigma(t)}$ is $-2$ times the logarithm of the product in [%full](statement:mt-hypothesis).
+
+</Proof>
+
+The matrix here is rectangular, one extra column per track, rather than the square augmented matrix of the previous chapter.
+For a single best assignment the two are equivalent, but the square one has many assignments for each association event, which differ only in how the dummy rows are matched to the dummy columns, and a ranking of assignments would list each event many times.
+
+```python
+{fusion/multitarget.py#partial}
+```
+
+## Ranking assignments
+
+The assignment problem gives the best assignment.
+How are the second best, the third, and so on found without listing them all?
+
+<Statement {...murtyDef} />
+
+The children of a popped subproblem partition what remains of it: every assignment of the subproblem other than $\sigma$ differs from $\sigma$ at some unforced row, and the child indexed by the first such row, in the order $r_1, \dots, r_l$, is the only one that contains it.
+So each assignment appears in exactly one subproblem at every stage, and the queue pops them in order of cost.
+Finding the $k$ best costs at most $k \, l$ solutions of assignment problems.
+
+```python
+{fusion/multitarget.py#murty}
+```
+
+## Committing late
+
+A hypothesis-oriented MHT, in the form of Cox and Hingorani [](cite:cox1996), expands each kept hypothesis by its few best children, keeps the best few children overall, and normalises their weights.
+The hypotheses kept after a few scans usually agree about the old scans and differ only about the recent ones.
+*$N$-scan pruning* makes this explicit: at each scan, the best hypothesis's decision of $N$ scans ago is final, and every hypothesis that disagrees with it is dropped.
+The tracker's output at any moment is the best hypothesis, but its association decisions become irrevocable only $N$ scans late.
+
+```python
+{fusion/multitarget.py#mht}
+```
+
+The crossing experiment of the previous chapter is run again, with MHT keeping eight hypotheses and committing either at once, $N = 0$, which is global nearest neighbour with ranked alternatives, or $N = 15$ scans late, a second and a half.
+It is run with two motion models: the constant-velocity model of intensity $q = 1$ used before, and one ten times tighter, $q = 0.1$, which is closer to the truth, since the targets drive perfectly straight.
+
+```python
+{/code/examples/multitarget.py#crossing}
+```
+
+<MhtSwaps>
+
+The fraction of fifty runs in which the two tracks ended on the wrong targets, against the angle between the paths, for MHT that commits at once (dashed) or fifteen scans late (solid), with a loose ($q = 1$) and a tight ($q = 0.1$) constant-velocity model.
+Half is what a coin would do.
+
+</MhtSwaps>
+
+At 10°, committing late cuts the swaps from {stats.tightNow10}% to {stats.tightLate10}% with the tight model, but only from {stats.looseNow10}% to {stats.looseLate10}% with the loose one.
+Deferral helps only if the later scans can tell the hypotheses apart, and they tell them apart through the motion model.
+In the wrong hypothesis, each track has swerved onto the other target's path at the crossing.
+A tight model says that targets do not swerve, so the detections after the crossing are unlikely under the wrong hypothesis, and its weight falls.
+A loose model lets a track swerve cheaply, so both hypotheses explain the later detections about equally well, and the tracker still guesses.
+
+At 5° and below, deferral does not help, {stats.tightNow5}% against {stats.tightLate5}% at 5° with the tight model, a difference within the noise of fifty runs.
+A second and a half after a crossing at 5°, the targets are only about 1.3 m apart, and with position noise of half a metre the scans so far do not separate the two hypotheses.
+No window of practical length recovers the identities when the measurements do not contain them, and the fix of the previous chapter, measuring what distinguishes the targets, is the only one.
+
+Large implementations usually take the *track-oriented* form, which stores a tree of possible histories for each track and builds global hypotheses only when needed, and the cost of maintaining the hypotheses is what limits them.
+The benefit of deferral is largest where ambiguities are short and the motion is well modelled, and smallest where targets stay close for long or move unpredictably.
+
+# The multi-target state as a set
+
+Every tracker so far carries a list of tracks and must decide which detection belongs to which.
+The decision is the source of the swaps, and its cost grows combinatorially.
+Is there a filter that estimates where the targets are, and how many, without ever deciding?
+
+There is, if the targets are not labelled.
+The multi-target state is then a finite set of states, of random size, and its law is what a Bayes filter should propagate.
+That law lives on a space of finite sets of every size, and its exact recursion is as combinatorial as the association problem it replaces.
+The probability hypothesis density filter propagates only its first moment, a function on the single-target space.
+
+In this section bold $\bfx$ denotes the random set of all target states, and $x$ a point of the single-target space $\bbX$.
+
+<Statement {...phdDef} />
+
+A PHD is not a probability density: its integral over a region is the expected number of targets there, not a probability.
+Its peaks are where targets probably are, and the mass under each peak is how many probably are there.
+For a Poisson process, the PHD determines the whole law, which is why the filter below is exact for Poisson processes and an approximation otherwise.
+
+<Statement {...phdFilter} />
+
+<Proof>
+
+The prediction is three standard operations on Poisson processes.
+Independent thinning of a Poisson process of intensity $D$ with retention probability $P_S$ gives a Poisson process of intensity $P_S D$.
+Independent displacement of its points by the kernel $f$ gives a Poisson process of intensity $x \mapsto \int f(x \mid x') P_S D(x') \dd x'$, by the displacement theorem.
+Superposition with the independent births adds $\gamma$.
+
+For the update, thin the predicted process into the undetected targets, a Poisson process of intensity $(1 - P_D) D^-$, and the detected ones, of intensity $P_D D^-$, independent of each other by the thinning theorem.
+Mark each detected target $x$ with its detection, drawn from $g(\cdot \mid x)$.
+By the marking theorem, the pairs (target, detection) form a Poisson process on $\bbX \times \bbZ$ of intensity $P_D \, g(z \mid x) \, D^-(x)$.
+Add the clutter as pairs (no target, detection), an independent Poisson process of intensity $\kappa$ in the detection coordinate.
+
+The detections, the projection of all pairs onto their second coordinate, are then a Poisson process of intensity $\kappa(z) + \int P_D \, g(z \mid \xi) \, D^-(\xi) \dd \xi$.
+Given the detections $z_{1:m}$, the pairs they belong to are independent, and the pair of $z_j$ is clutter with probability proportional to $\kappa(z_j)$, or has target $x$ with density proportional to $P_D \, g(z_j \mid x) \, D^-(x)$.
+So the expected number of detected targets in $A$ given the detections is
+
+$$
+	\sum_{j=1}^m \frac{\int_A P_D \, g(z_j \mid x) \, D^-(x) \dd x}{\kappa(z_j) + \int P_D \, g(z_j \mid \xi) \, D^-(\xi) \dd \xi} .
+$$
+
+The undetected targets are independent of the detections, so their expected number in $A$ is still $\int_A (1 - P_D) D^-$.
+The sum of the two is $\int_A D^+$.
+
+</Proof>
+
+The update has a reading that makes it easy to remember.
+Each detection carries one unit of mass and shares it between clutter, in proportion to $\kappa(z_j)$, and the predicted targets, in proportion to how well each explains it.
+The undetected part of the prediction survives with the fraction $1 - P_D$ of its mass.
+No detection is ever assigned: every detection updates every target, weighted.
+
+The posterior given the detections is not a Poisson process, because the number of detected targets is at most $m$.
+The PHD filter replaces it by the Poisson process with the same intensity before the next scan, and that replacement is its one approximation.
+
+## The Gaussian mixture implementation
+
+For linear Gaussian models the recursion has a closed form [](cite:vo2006).
+
+<Statement {...gmphd} />
+
+<Proof>
+
+Each component of $D$ passes through the prediction as in the Kalman filter, by the Gaussian integral $\int \varphi(x; F x', Q) \, \varphi(x'; m, P) \dd x' = \varphi(x; F m, F P F^\T + Q)$.
+In the update, the product $\varphi(z; H x, R) \, \varphi(x; m, P)$ equals $\varphi(z; H m, S) \, \varphi(x; m + K (z - H m), P^+)$, the identity behind the Kalman update (*State Estimation*, §8.2), and the denominator is the sum of the factors $\varphi(z_j; H m_l, S_l)$ weighted by $P_D w_l$.
+
+</Proof>
+
+```python
+{fusion/multitarget.py#phd}
+```
+
+The number of components grows by a factor of the number of detections plus one at every scan.
+Components of negligible weight are dropped, and components close to each other in the Mahalanobis metric are merged by moment matching, as in the mixing step of the IMM filter.
+The estimates are read off as the means of the components heavy enough to be a target, and a component of weight near two is reported as two targets at the same place.
+
+```python
+{fusion/multitarget.py#prune}
+```
+
+# A road with cars coming and going
+
+How does the PHD filter behave on a road?
+Cars enter a two-lane road, two hundred metres long, at either end at random times and drive through at 10 m/s.
+A sensor scans five times a second, detects each car with probability $P_D = 0.9$ with position noise of half a metre, and reports ten false detections per scan, spread uniformly over the road and its margins.
+The birth intensity has one component at each end of the road, moving inwards, so that the filter expects new targets only where cars can enter.
+
+```python
+{/code/examples/multitarget.py#road}
+```
+
+```python
+{/code/examples/multitarget.py#phd-run}
+```
+
+<Cardinality>
+
+One run on the road: the number of cars present, the total mass of the PHD, which is the filter's expected number of targets, and the number of estimates it reports.
+
+</Cardinality>
+
+The filter finds the cars as they enter, follows them, and lets them go as they leave, all without a single association decision and with ten false detections a scan.
+The total mass follows the number of cars, but jitters.
+The number of estimates is too small in {stats.under}% of the scans and too large in {stats.over}%.
+
+Why is it so often too small?
+When a car is not detected, the update multiplies its component by $1 - P_D = 0.1$, and the component falls below the threshold for reporting it.
+The next detection restores it, so the target disappears from the output for one scan in ten.
+A single miss removes a target, because the Poisson model of the number of targets says that the variance of the count equals its mean, and a miss is weak evidence against a target only if the count is known to be stable.
+
+How should the output be compared with the truth, when the two are sets of different sizes with no labels?
+The metric used in the literature penalises both localisation and cardinality errors, with a cut-off that says how far off an estimate may be before it counts as a missing target.
+
+<Statement {...ospaDef} />
+
+```python
+{fusion/multitarget.py#ospa}
+```
+
+Over ten runs of the road, with a cut-off of ten metres, the mean OSPA distance is {stats.ospa} m.
+Most of it is the cut-off paid for the missed targets of the last paragraph, not the error in the position of the targets found.
+One missing estimate among eight cars alone gives an OSPA distance of $c / \sqrt 8 \approx 3.5$ m, as much as an error of 3.5 m in every one of the eight positions.
+
+# What replaces the PHD filter
+
+The PHD filter shows that association can be avoided, and it is cheap: its cost is linear in the number of targets and detections.
+It gives up two things that a road needs.
+
+The first is a stable count.
+The *cardinalised* PHD filter propagates the full distribution of the number of targets alongside the intensity, and no longer loses a target at a single miss, at a higher cost per scan.
+
+The second is identity.
+The PHD filter reports a set of states, not tracks, and a planner that must know whether the car ahead now is the car that was ahead a second ago cannot use it directly.
+The filters of the *labelled* random finite set family give each target a label that is part of its state, and propagate a law of labelled sets that is closed under the Bayes update: the generalised labelled multi-Bernoulli filter [](cite:vo2013).
+The *Poisson multi-Bernoulli mixture* filter splits the targets into those never detected, kept as a Poisson process as in the PHD filter, and those detected at least once, kept as a mixture over association hypotheses of independent Bernoulli components, each present with some probability [](cite:garciafernandez2018).
+Its hypotheses are those of MHT, its undetected targets are those of the PHD filter, and for the standard model with Poisson births its form is preserved exactly by the Bayes recursion.
+The ideas of this chapter, scores, ranked hypotheses and intensities, are the pieces these filters are built from.
+
+# Summary
+
+- A track's score is the log-likelihood ratio of its history, target against clutter.
+  Wald's sequential test confirms or deletes it at thresholds set directly from the error rates wanted.
+- MHT keeps the global association hypotheses of largest weight.
+  The best children of a hypothesis are the best assignments of a rectangular cost matrix, found in order by Murty's algorithm, and $N$-scan pruning makes decisions final $N$ scans late.
+- Deferring a decision helps only as much as the later scans discriminate between the hypotheses, which they do through the motion model.
+  Two targets crossing at 10° keep their identities with a tight model and a deferral of a second and a half; at a few degrees, nothing of practical length helps.
+- The PHD is the intensity of the random set of target states, and the PHD filter propagates it exactly for Poisson processes, with every detection shared between clutter and all targets instead of assigned.
+  With linear Gaussian models it is a Gaussian mixture filter.
+- The PHD filter's count has Poisson variance, so a single missed detection removes a target from its output, and it has no labels.
+  The cardinalised PHD, labelled random finite set and Poisson multi-Bernoulli mixture filters repair these.
+- The OSPA distance compares sets of estimates and truths, with a cut-off that charges a missed or false target as a fixed position error.

@@ -178,7 +178,7 @@ The third option is to decide late.
 *Multiple hypothesis tracking*, MHT, keeps several global hypotheses of the assignments over the last few scans, each a complete and consistent set of tracks, with its posterior probability [](cite:reid1979).
 When the targets are close and the assignment is ambiguous, both hypotheses survive.
 When, a few scans later, the targets have separated and one hypothesis explains the new detections much better than the other, the worse one is pruned.
-In the crossing experiment, MHT with a window of a second would see the targets separate and keep the assignment that the later scans confirm.
+[](chap:multitarget) implements MHT and runs it on the crossing experiment: with a tight enough motion model, deferring by a second and a half nearly removes the swaps at 10°, and at a few degrees nothing helps.
 
 The cost is combinatorial.
 The number of hypotheses grows exponentially with the window and with the number of ambiguous tracks, and every practical MHT prunes aggressively: it keeps the best few hypotheses, which are found with the same assignment solvers as global nearest neighbour, and merges tracks whose recent histories agree.
