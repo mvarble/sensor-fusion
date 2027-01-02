@@ -1,0 +1,180 @@
+---
+title: Extrinsic and temporal calibration
+summary: Where one sensor sits relative to another and how late its timestamps are, found from the motion that both sensors see; the hand-eye equations and their solution, why a car that only drives and turns cannot calibrate its sensors' height, and how the delay left over by clock synchronization is found from angular rates and estimated online.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Excitation from './Excitation.svelte';
+	import Offset from './Offset.svelte';
+	import excitation from '$data/calibration/excitation.json';
+	import offset from '$data/calibration/offset.json';
+	import * as handEye from './statements/cal-hand-eye.md';
+	import * as degenerate from './statements/cal-degenerate.md';
+	import * as offsetDef from './statements/cal-offset.md';
+
+	// The numbers the prose quotes.
+	const at = (tilt) => excitation.tilt.reduce((b, v, k) => (Math.abs(Math.log(v / tilt)) < Math.abs(Math.log(excitation.tilt[b] / tilt)) ? k : b), 0);
+	const flat = at(0.1);
+	const rough = at(3);
+	const stats = {
+		flatRotation: excitation.rotation[flat].toFixed(2),
+		flatHeight: (100 * excitation.height[flat]).toFixed(0),
+		flatLateral: (100 * excitation.lateral[flat]).toFixed(0),
+		roughRotation: excitation.rotation[rough].toFixed(2),
+		roughHeight: (100 * excitation.height[rough]).toFixed(0),
+		slalom: offset.slalom.estimate.toFixed(1),
+		straight: offset.straight.estimate.toFixed(0),
+		straightPeak: Math.max(...offset.straight.score).toFixed(2),
+	};
+</script>
+
+Every fusion in this book has taken for granted that each sensor's pose on the vehicle is known, and [](chap:clocks) ended with a delay that no clock can measure.
+Both are *calibrations*: constants that relate one sensor's measurements to another's.
+This chapter finds them from the motion that the sensors see, without a target, and shows what motion is needed.
+
+The code is in `fusion/calibration.py`.
+
+# What goes wrong when a calibration is wrong
+
+How much does an extrinsic error cost?
+A lidar whose rotation on the roof is wrong by half a degree places a point at 60 m half a metre from where it is.
+The lidar's own registration does not notice, because every point of the sweep moves together; what notices is another sensor.
+The camera's detections no longer land on the lidar's points, the radar's tracks sit beside the lidar's objects, and the localization of [](chap:localization) registers the car to a map that is slightly rotated from the one the IMU integrates in.
+
+A translation error is smaller in effect but subtler.
+A lidar whose position is wrong by 10 cm reports the car's position wrong by 10 cm while the car drives straight, and while it turns, reports a lever-arm velocity of the turn rate times that offset, which the filter reads as a velocity error of the IMU.
+
+A time offset acts like a translation error that grows with speed, as in [](chap:clocks): 20 ms at 30 m/s is 60 cm.
+
+# The hand-eye equations
+
+What do two sensors on one rigid body see of each other?
+Each measures its own motion: the IMU by integration, the lidar by odometry, a camera by visual odometry.
+The two motions differ only because the sensors sit at different places and point in different directions, so the difference determines where each sits.
+
+<Statement {...handEye} />
+
+<Proof>
+
+The pose of b at the end of the interval, in a's frame at the start, is reached in two ways: first moving a and then stepping to b, or first stepping to b and then moving b.
+So $u_a \, x = x \, u_b$.
+Its rotation part is $r_a \, r = r \, r_b$, which says that $r_b = r^\top r_a \, r$.
+A rotation conjugated by $r$ has the rotation vector rotated by $r$, because $r^\top \exp(\hat\alpha) \, r = \exp\big((r^\top \alpha)^\wedge\big)$; hence $\beta = r^\top \alpha$.
+Its translation part is $r_a \, t + t_a = r \, t_b + t$, which rearranges to the second equation.
+
+</Proof>
+
+The name comes from robotics, where the problem was to find a camera on a robot's hand from the hand's known motions and the camera's [](cite:tsai1989).
+The solution is in two steps.
+The rotation equation pairs the rotation vectors of the two sensors, and the rotation that best maps one set onto the other is the orthogonal Procrustes problem of [](chap:registration), without the centring.
+
+```python
+{fusion/calibration.py#hand-eye-rotation}
+```
+
+With the rotation known, the translation equations are linear in $t$, and least squares solves them.
+
+```python
+{fusion/calibration.py#hand-eye-translation}
+```
+
+Both steps return singular values, and the next section shows why those matter more than the estimate.
+
+# The motion a calibration needs
+
+What does a car that drives on a flat road, and only turns, tell the calibration?
+Each interval's rotation is a yaw about the vertical, so every rotation vector $\alpha^{(i)}$ is vertical.
+
+<Statement {...degenerate} />
+
+<Proof>
+
+A rotation $q$ about $n$ leaves $n$ fixed, so $q \, r \, \beta^{(i)} = q \, \alpha^{(i)} = \alpha^{(i)}$, and $q r$ satisfies the rotation equations for every $i$.
+The rotation $r_a^{(i)}$ is about $n$ too, so $(r_a^{(i)} - I) \, n = 0$ and adding $c \, n$ to $t$ leaves every translation equation unchanged.
+
+</Proof>
+
+A car on a flat road is exactly this case, nearly: the lidar's height above the IMU cannot be found at all, and its roll and pitch relative to the IMU only as well as the car happens to roll and pitch.
+The stacked matrix of the translation step has a singular value near zero, and the rotation step's second singular value is small; checking them before trusting the calibration is the whole reason to return them.
+
+The experiment calibrates a lidar mounted 1.1 m ahead of the IMU and 1.6 m above it, turned by a quarter turn in yaw, from 200 half-second intervals of driving.
+Each interval moves the car 5 m forward with a yaw spread of 0.1 rad, and rolls and pitches it with a spread that the experiment varies.
+Both sensors' relative motions carry the noise of odometry, 0.02° in rotation and 1 cm in translation.
+
+```python
+{/code/examples/calibration.py#intervals}
+```
+
+<Excitation>
+
+The median over 20 calibrations of the error of the lidar's rotation and of its height and lateral position relative to the IMU, against the spread of the roll and pitch of the car over each half-second interval.
+Both axes are logarithmic.
+
+</Excitation>
+
+With a tenth of a degree of roll and pitch per interval, typical of a smooth road, the rotation is wrong by {stats.flatRotation}° and the height by {stats.flatHeight} cm, while the lateral position, which the yaw determines, is good to {stats.flatLateral} cm.
+With three degrees, the rotation is good to {stats.roughRotation}° and the height to {stats.roughHeight} cm.
+A calibration drive is therefore not a drive around the block: it needs hills, sharp braking, speed bumps, or a ramp that rolls the car, and it should report the singular values with its answer.
+
+For the height in particular, the usual practice is to measure it with a tape or from a CAD model of the vehicle, and to calibrate only the rest.
+
+# Time offsets
+
+[](chap:clocks) left each sensor's stamps late by a constant latency that no clock can see.
+How does the motion reveal it?
+A lidar whose stamps are 20 ms late reports each sweep's rotation 20 ms after the IMU reports the same rotation.
+Matching the two streams of angular rate in time finds the offset, and matching their norms does so without knowing the rotation between the sensors, which may not be calibrated yet.
+
+<Statement {...offsetDef} />
+
+```python
+{fusion/calibration.py#time-offset}
+```
+
+The experiment compares a 100 Hz IMU with lidar odometry at 10 Hz, each sweep's rate the mean over the sweep, stamped at its middle 20 ms late, over a minute of driving.
+On one drive the car weaves in a slalom, its yaw rate swinging by 0.2 rad/s at 0.4 Hz; on the other it drives straight, and its rates are small vibrations and noise.
+
+```python
+{/code/examples/calibration.py#rates}
+```
+
+<Offset>
+
+The correlation of the norms of the angular rates of an IMU and of lidar odometry stamped 20 ms late, against the candidate offset, over a minute of a slalom and a minute of straight driving.
+
+</Offset>
+
+On the slalom, the correlation peaks sharply near 20 ms, and the parabola through the peak gives {stats.slalom} ms.
+On the straight road, the correlation never exceeds {stats.straightPeak}, and its peak, at {stats.straight} ms, is noise.
+The same lesson as for the extrinsic: a calibration is only as good as the motion it was computed from, and the motion a car makes in ordinary driving is not enough.
+
+# Calibrating online
+
+Both calibrations drift.
+A sensor mount flexes with temperature, a bracket is knocked, a driver update changes a latency.
+An estimator can carry the calibrations as states, so that they are refined while the car drives and their covariances show when they are not.
+
+How does a time offset enter a filter's measurement model?
+A measurement stamped $s$ was made at $s - d$, so it measures the state at that time, and to first order in $d$ that state is the state at $s$ moved back along its twist:
+
+$$
+	x(s - d) \approx x(s) \oplus \big( -d \, \xi(s) \big) ,
+$$
+
+where $\xi(s)$ is the twist of the body at $s$.
+The Jacobian of the measurement with respect to $d$ is the Jacobian with respect to the pose applied to $-\xi(s)$, so the offset is observable exactly when the body moves, and its rotational part exactly when the body turns [](cite:li2014).
+This is the online form of what the slalom showed.
+
+The extrinsic enters as a pose composed with the body's pose in the measurement model, and the proposition on motion about one axis says which of its directions the filter learns; the others keep their prior covariance, which is the honest answer.
+A filter that is not given that prior, or that linearizes so that the unobservable directions appear observable, becomes confident about them; that failure, and its fix, is the subject of observability analysis.
+
+The offline alternative, used by tools such as Kalibr, writes the trajectory as a continuous-time spline, so that a measurement at any time, offset or not, is a function of the spline's coefficients, and solves for the trajectory, the extrinsics and the offsets together in one batch [](cite:furgale2013).
+
+# Summary
+
+- Two sensors on one body see motions that differ by their relative pose, $u_a \, x = x \, u_b$; the rotation follows from a Procrustes problem on the rotation vectors, and the translation from linear least squares.
+- Rotation about one axis leaves the extrinsic's rotation about that axis and its translation along it undetermined; a car on a flat road cannot find its lidar's height, and finds roll and pitch only as well as it rolls and pitches.
+- A time offset shows as a lag between the two sensors' angular rates; correlating their norms finds it without the extrinsic, when the motion changes enough.
+- Calibrations carried as filter states are refined online, in the directions the motion excites, and should keep their prior in the others.
