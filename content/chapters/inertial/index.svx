@@ -1,0 +1,194 @@
+---
+title: Inertial sensing
+summary: What an inertial measurement unit measures and how it errs, reading its noise from the Allan deviation, strapdown integration, and why dead reckoning with a MEMS unit drifts by metres in half a minute, mostly because of the gyroscopes.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Allan from './Allan.svelte';
+	import Drift from './Drift.svelte';
+	import allan from '$data/inertial/allan.json';
+	import drift from '$data/inertial/drift.json';
+	import * as modelDef from './statements/in-model.md';
+	import * as allanDef from './statements/in-allan.md';
+	import * as slopes from './statements/in-slopes.md';
+	import * as mechanization from './statements/in-mechanization.md';
+	import * as driftProp from './statements/in-drift.md';
+
+	// The numbers the prose quotes. The drift is sampled every half second.
+	const at = (t) => drift.rms[Math.round(t / 0.5) - 1];
+	const stats = {
+		arwRead: allan.arw_read.toFixed(2),
+		floor: allan.floor.toFixed(1),
+		drift10: (100 * at(10)).toFixed(0),
+		drift30: at(30).toFixed(1),
+		drift60: at(60).toFixed(0),
+		gyroShare: Math.round((100 * drift.terms['gyro bias'].at(-1) ** 2) / drift.total.at(-1) ** 2),
+	};
+</script>
+
+An inertial measurement unit, IMU, measures the rate at which it turns and the force that holds it on its path.
+It needs nothing outside the vehicle: no light, no line of sight to a satellite, no map.
+That makes it the one sensor that always works, and the reference against which the others are checked and between whose measurements they are interpolated.
+Its weakness is that it measures derivatives, and position is obtained from it by integrating twice, so every error it makes grows without bound.
+
+This chapter describes what an IMU measures and how its errors are specified, shows how to read the specifications from data with the Allan deviation, and integrates the measurements into a trajectory to see how fast the errors grow.
+The sensor used throughout is modelled on the datasheet of an industrial MEMS unit, the Analog Devices ADIS16470, whose gyroscopes have an angular random walk of 0.34°/√h and a bias instability of 8°/h, and whose accelerometers have a velocity random walk of 0.037 m/s/√h and a bias instability of 13 µg.
+Units of this class, and cheaper ones, are what vehicles carry.
+
+The code is in `fusion/inertial.py`.
+
+# What an inertial unit measures
+
+An accelerometer is a proof mass on a spring.
+In free fall the spring is relaxed, whatever the acceleration, and at rest on a table it is compressed by the weight of the mass.
+So an accelerometer does not measure acceleration: it measures the acceleration relative to free fall, the *specific force*.
+
+<Statement {...modelDef} />
+
+At rest and level, $a = 0$ and $g = (0, 0, -9.81)$ m/s², so the accelerometers read $(0, 0, 9.81)$ m/s², pointing up.
+This is what makes an IMU useful at rest: the direction of the measured specific force is the vertical, so a stationary IMU knows its roll and pitch.
+It is also what makes it dangerous in motion: an error in the attitude rotates the large gravity vector into the horizontal, where it is indistinguishable from an acceleration.
+
+The model above is the minimum.
+Real units add a scale factor error and a misalignment of each axis, a sensitivity of the gyroscopes to acceleration, and a dependence of every term on temperature.
+Most of these are calibrated by the manufacturer or at the factory, and what remains after calibration is usually folded into the biases and their drift.
+The gyroscopes also measure the Earth's rotation, 15°/h, which an estimator working in an Earth-fixed frame must subtract.
+For a MEMS unit with a bias instability of 8°/h, the Earth's rate is about as large as the gyroscopes' own error, which has a consequence: such a unit cannot find north by sensing the Earth's rotation, as a navigation-grade unit can, and its heading must come from somewhere else.
+
+# Specifying the noise
+
+What do the numbers on a datasheet mean?
+A *white noise* of density $N$ in a gyroscope is integrated by the strapdown integration into an attitude error that is a random walk, with standard deviation $N \sqrt t$.
+That is why its density is quoted as an *angular random walk*, in °/√h, and the accelerometers' white noise as a *velocity random walk*, in m/s/√h.
+A density of $N$ in °/√h is $N / 60$ in °/s/√Hz, the unit in which noise densities are also quoted.
+
+The bias is not constant.
+Over seconds it is, but over minutes it wanders, with a spectrum that rises toward low frequencies.
+Its *bias instability* is the smallest amount by which the bias can be pinned down by averaging: average for longer and the white noise averages out, but average too long and the bias itself has moved.
+The tool that makes this precise is the Allan variance, introduced for the stability of atomic clocks [](cite:allan1966) and standard for inertial sensors [](cite:elsheimy2008).
+
+<Statement {...allanDef} />
+
+<Statement {...slopes} />
+
+<Proof>
+
+For white noise, the averages over disjoint intervals are independent, each $\bar \bfy_k = N (\bfW_{(k+1) \tau} - \bfW_{k \tau}) / \tau$ with variance $N^2 / \tau$, so the expected squared difference of two is $2 N^2 / \tau$.
+
+For a random walk, write $\bfA \defeq \int_0^\tau \bfW_s \dd s$ and $\bfB \defeq \int_\tau^{2 \tau} \bfW_s \dd s$, so that $\bar \bfy_1 - \bar \bfy_0 = K (\bfB - \bfA) / \tau$.
+Then
+
+$$
+	\bfB - \bfA = \int_0^\tau (\bfW_{s + \tau} - \bfW_s) \dd s = \int_0^\tau (\bfW_\tau - \bfW_s) \dd s + \int_0^\tau (\bfW_{s + \tau} - \bfW_\tau) \dd s ,
+$$
+
+and the two integrals are independent, because they depend on the increments of $\bfW$ on $[0, \tau]$ and $[\tau, 2 \tau]$.
+Each is a Gaussian with variance $\int_0^\tau \int_0^\tau \min(\tau - s, \tau - u) \dd s \dd u = \tau^3 / 3$.
+So the difference has variance $2 K^2 \tau / 3$, and half of it is $K^2 \tau / 3$.
+The additivity follows from the independence of the signals, since the cross terms have zero mean.
+
+</Proof>
+
+So on logarithmic axes, white noise is a line of slope $-\tfrac{1}{2}$, which reaches $N$ at $\tau = 1$ s, and a random walk a line of slope $+\tfrac{1}{2}$.
+Between them, a real sensor's bias wanders with a spectrum close to $1 / f$, *flicker noise*, whose Allan deviation is flat.
+The level of the flat part is what datasheets quote as the in-run bias stability.
+
+```python
+{fusion/inertial.py#allan}
+```
+
+The experiment simulates two hours of one gyro axis at rest.
+Its noise is white at the specified density, and its bias wanders as a sum of three Gauss–Markov processes with correlation times of 3, 30 and 300 seconds, which is a standard way of imitating flicker noise over a range of time scales.
+
+```python
+{fusion/inertial.py#noise}
+```
+
+```python
+{/code/examples/inertial.py#allan-run}
+```
+
+<Allan>
+
+The Allan deviation of two hours of a simulated gyro axis at rest, with the white noise line of slope $-\tfrac{1}{2}$ and the level of the specified bias instability.
+
+</Allan>
+
+Read at one second, the white noise line gives an angular random walk of {stats.arwRead}°/√h, the value that was simulated to two decimal places.
+Beyond about twenty seconds the curve leaves the white noise line and levels off at about {stats.floor}°/h, the bias instability.
+On a real unit, the same plot, from a few hours of data recorded at rest at a constant temperature, is how the noise parameters of a filter are chosen, and it is worth making for every unit type a system uses, because datasheets are measured under ideal conditions and a sensor mounted in a vehicle rarely meets them.
+
+# Strapdown integration
+
+How is a trajectory recovered from the measurements?
+By inverting the measurement model: the gyroscopes give the derivative of the attitude, and the attitude rotates the specific force into the local frame, where gravity is added back to give the acceleration.
+
+<Statement {...mechanization} />
+
+```python
+{fusion/inertial.py#strapdown}
+```
+
+The step above is first order in $\Delta t$, which is adequate at the rates of a few hundred hertz at which MEMS units sample and for the motions of a car.
+Units that output at lower rates integrate internally at a higher one, and report *increments* of angle and velocity, with corrections, called *coning* and *sculling*, for the rotation of the body during the sample period.
+The equations also neglect the Earth's rotation and the variation of gravity with position, which a navigation-grade system in ECEF keeps.
+
+An estimator that uses an IMU rarely integrates it on its own.
+It integrates between the measurements of other sensors, and it estimates the biases as part of its state.
+When it is a smoother, it summarises the IMU's measurements between two keyframes by *preintegrated* increments of rotation, velocity and position that do not depend on the keyframes' poses and velocities, so that relinearising does not mean reintegrating.
+[](chap:lidar-odometry) deskewed lidar scans with a constant velocity, and the chapter on lidar-inertial odometry uses the IMU instead.
+
+# How fast dead reckoning drifts
+
+Suppose the IMU is integrated on its own, from a perfectly known initial state.
+How long does its position stay useful?
+
+<Statement {...driftProp} />
+
+<Proof>
+
+Write $\bfpsi$ for the attitude error, a small rotation in the local frame, and take the first horizontal axis.
+The gyro error rotates the estimated attitude, so $\dot{\bfpsi} = r (b_g + \bfn_g)$, and at rest $r = I$.
+The estimated specific force in the local frame is then rotated by $\bfpsi$, and since the true specific force is $\abs{g}$ straight up, the horizontal acceleration error along the first axis is $\pm \abs{g} \, \bfpsi_2 + b_{a,1} + \bfn_{a,1}$, to first order.
+The position error is the double integral of the acceleration error.
+The four terms are then, in order: $\tfrac{1}{2} b_{a,1} t^2$; $V \int_0^t \bfW_s \dd s$, with variance $V^2 t^3 / 3$; $\abs{g} b_{g,2} t^3 / 6$, since $\bfpsi_2 = b_{g,2} t$; and $\abs{g} N \int_0^t \int_0^s \bfW_u \dd u \dd s = \abs{g} N \int_0^t \tfrac{1}{2} (t - u)^2 \dd \bfW_u$, with variance $\abs{g}^2 N^2 t^5 / 20$ by the Itô isometry.
+
+</Proof>
+
+The powers tell the story.
+The accelerometers' errors grow as $t^2$ and $t^{3/2}$, the gyroscopes' as $t^3$ and $t^{5/2}$, with a factor of $\abs{g} \approx 10$ m/s² in front.
+A tilt error of one milliradian makes the same horizontal acceleration error as an accelerometer bias of 1 mg, about eighty times the bias of the unit simulated here.
+The experiment integrates two hundred units at rest for a minute, with biases drawn at the specified stabilities and constant in each run.
+
+```python
+{/code/examples/inertial.py#drift}
+```
+
+<Drift>
+
+The root-mean-square horizontal position error of two hundred units integrated at rest from their true states (blue), the first-order prediction from all four error sources (black), and the prediction from each source alone (dashed).
+
+</Drift>
+
+The simulation follows the prediction.
+The error is {stats.drift10} cm after ten seconds, {stats.drift30} m after thirty, and {stats.drift60} m after a minute, and at a minute the gyro bias accounts for {stats.gyroShare}% of its variance.
+An accelerometer bias of 13 µg, which would alone give a third of a metre in a minute, is irrelevant next to a gyro bias of 8°/h.
+
+Three conclusions follow for a vehicle.
+First, a MEMS IMU bridges gaps of a second or two in its other sensors with centimetre errors, but not gaps of a minute, such as a long tunnel without lidar features.
+Second, the quantity worth estimating is the gyro bias, and it is observable only when something else measures the attitude or the position: every aided estimator in this book is in part a gyro calibration.
+Third, the first-order model is honest only over short times: after several minutes, the Schuler feedback of a real Earth's gravity, which points toward the Earth's centre from wherever the estimate thinks it is, bounds the growth of horizontal errors, with a period of 84 minutes, and the vertical channel diverges instead.
+Neither matters at the time scales at which a car relies on its IMU alone.
+
+# Summary
+
+- An accelerometer measures the specific force, acceleration less gravity in the body frame, so at rest it measures the vertical; a gyroscope measures the angular rate.
+  Both add a slowly varying bias and white noise.
+- Angular and velocity random walk are the densities of the white noises; the in-run bias stability is the floor of the Allan deviation.
+- The Allan deviation of white noise falls as $\tau^{-1/2}$, that of a random walk rises as $\tau^{1/2}$, and flicker noise is flat; reading the three from a long recording at rest gives a filter's noise parameters.
+- Strapdown integration rotates by the measured rate, rotates the measured specific force into the local frame, adds gravity and integrates twice.
+- Dead reckoning errors grow as $t^{3/2}$ and $t^2$ from the accelerometers and as $t^{5/2}$ and $t^3$ from the gyroscopes, amplified by gravity.
+  With an industrial MEMS unit the error is centimetres after ten seconds and tens of metres after a minute, almost all from the gyro bias.
+- A MEMS gyro's bias is as large as the Earth's rate, so the unit cannot find north itself, and its heading and biases must be estimated from other sensors.
