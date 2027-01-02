@@ -1,0 +1,200 @@
+---
+title: Cameras and radar
+summary: The pinhole camera and the Jacobians of projection, why stereo depth degrades with the square of the range and is biased, and what an automotive radar measures, with the ego-velocity that its Doppler measurements of the static world give once moving targets are rejected.
+---
+
+<script>
+	import Statement from '$lib/components/Statement.svelte';
+	import Proof from '$lib/components/Proof.svelte';
+	import Stereo from './Stereo.svelte';
+	import Doppler from './Doppler.svelte';
+	import stereo from '$data/perception/stereo.json';
+	import doppler from '$data/perception/doppler.json';
+	import * as pinholeDef from './statements/pc-pinhole.md';
+	import * as jacobian from './statements/pc-jacobian.md';
+	import * as stereoProp from './statements/pc-stereo.md';
+	import * as radarDef from './statements/pc-radar.md';
+	import * as ego from './statements/pc-ego.md';
+
+	// The numbers the prose quotes.
+	const at = (key, z) => stereo[key][stereo.range.indexOf(z)];
+	const norm = (v) => Math.hypot(v[0] - doppler.truth[0], v[1] - doppler.truth[1]);
+	const stats = {
+		std10: (100 * at('std', 10)).toFixed(0),
+		std40: at('std', 40).toFixed(1),
+		std80: at('std', 80).toFixed(0),
+		bias80: at('bias', 80).toFixed(1),
+		lsError: norm(doppler.ls).toFixed(1),
+		ransacError: (100 * norm(doppler.ransac)).toFixed(0),
+		lsRms: doppler.rms['least squares'].toFixed(1),
+		ransacRms: (100 * doppler.rms['RANSAC']).toFixed(0),
+	};
+</script>
+
+The sensors of the earlier chapters measure the vehicle's own motion, or its position in the world.
+Cameras and radars are mostly used to see other things: lanes, signs, cars, pedestrians.
+But every detection they make is a measurement with a model and an error, and fusing their detections with those of a lidar, or using them to localize, needs the model.
+This chapter gives the measurement models of both, and for each the one fact about its errors that most shapes how it is fused.
+
+For a camera, the fact is that it measures directions precisely and distances badly.
+For a radar, it is that it measures the velocity along the line of sight directly, which makes a single radar scan a measurement of the vehicle's own velocity.
+
+The code is in `fusion/camera.py` and `fusion/radar.py`.
+
+# The pinhole camera
+
+What does a pixel measure?
+A camera is a box with a hole: the light from a point in the world passes through the optical centre and lands on the sensor behind it, at a position proportional to the point's direction.
+
+<Statement {...pinholeDef} />
+
+A real lens bends the rays a little away from the pinhole's straight lines, most at the edges of the image.
+The standard *distortion models* map the ideal normalised image coordinates $(X / Z, Y / Z)$ through a polynomial in their radius, with a few more terms for a lens that is not centred, before the intrinsic matrix is applied; intrinsic calibration estimates $K$ and the distortion's coefficients from images of a known target [](cite:hartley2004).
+The pinhole model then applies to the undistorted image.
+
+Most automotive cameras also have a *rolling shutter*: the rows of the image are exposed one after another over tens of milliseconds, so a point is seen from the pose the camera had when its row was exposed.
+This is the same problem as a lidar's sweep in [](chap:lidar-odometry), with rows in place of firing times, and it is solved the same way, with a pose that depends on time.
+
+Every use of a camera in estimation, from calibration to visual odometry, minimises reprojection errors, and needs their derivatives.
+
+<Statement {...jacobian} />
+
+<Proof>
+
+The derivative of $\pi$ at $p$ is $D$, by differentiating the two quotients.
+The derivative of $r^\T (w - t)$ with respect to $w$ is $r^\T$.
+For the pose, $(x \Exp(\tau))^\inv w = \Exp(-\tau) \, p$, and to first order
+
+$$
+	\Exp(-\tau) \, p = p - \rho - \theta \times p = p - \rho + p^\wedge \theta ,
+$$
+
+whose derivative with respect to $(\rho, \theta)$ is $[-I \;\; p^\wedge]$.
+The chain rule gives the two products.
+
+</Proof>
+
+```python
+{fusion/camera.py#project}
+```
+
+The matrix $D$ shows where a camera is blind.
+Its null space is spanned by $p$ itself: moving the point along its own ray does not move its pixel.
+A single camera measures two of a point's three coordinates, the two angles, and nothing about the third.
+
+# Depth from two views
+
+Two cameras a known distance apart see a point from two directions, and the depth follows from the triangle they form.
+For a *rectified* pair, whose images have been warped so that the two cameras appear parallel and side by side, a point appears on the same row of both images, shifted horizontally by the *disparity* $d = f B / Z$, with $B$ the *baseline*, the distance between the cameras.
+How accurate is the depth?
+
+<Statement {...stereoProp} />
+
+<Proof>
+
+Expand the estimate to second order in $\bfeta$:
+
+$$
+	\hat Z = \frac{f B}{d} \Big( 1 + \frac{\bfeta}{d} \Big)^\inv = Z \Big( 1 - \frac{\bfeta}{d} + \frac{\bfeta^2}{d^2} \Big) + O(\bfeta^3) .
+$$
+
+The first-order term has standard deviation $Z \sigma_d / d$, which is $Z^2 \sigma_d / (f B)$, and the second-order term has mean $Z \sigma_d^2 / d^2$, which is $Z^3 \sigma_d^2 / (f B)^2$.
+
+</Proof>
+
+```python
+{fusion/camera.py#stereo}
+```
+
+```python
+{/code/examples/perception.py#stereo-run}
+```
+
+<Stereo>
+
+The depth error of a stereo pair with a focal length of 1000 pixels, a baseline of 30 cm and half a pixel of noise in each image, against range: simulated standard deviation and mean error (dots), and the predictions of the proposition (lines).
+
+</Stereo>
+
+The error grows with the square of the range.
+It is {stats.std10} cm at ten metres, {stats.std40} m at forty and {stats.std80} m at eighty, where the prediction, which is first order, starts to underestimate it.
+The mean error grows with the cube of the range, {stats.bias80} m at eighty metres, and it is always positive: stereo overestimates the depth of distant points, because the reciprocal of the disparity is convex.
+An estimator that averages stereo depths of a distant car over several frames inherits the bias, and no amount of averaging removes it.
+Fusing in inverse depth, or in the disparity itself, where the noise is Gaussian and the model is exactly linear in the measurement, avoids it.
+
+A lidar measures range to a few centimetres at a hundred metres.
+That is the main reason why lidar has dominated the geometry of autonomous driving, and why a camera's detections are usually given depth by associating them with lidar points or radar detections, not by stereo.
+A camera's strength is elsewhere: its angles are precise, a pixel being a thousandth of a radian, and it sees what things are.
+
+# Radar
+
+What does an automotive radar measure?
+It transmits a radio signal whose frequency sweeps rapidly, and the reflections come back delayed and shifted in frequency.
+The delay gives the range, the Doppler shift gives the velocity along the line of sight, and the differences of phase between several receiving antennas give the direction.
+
+<Statement {...radarDef} />
+
+A radar sees through rain, fog and darkness, and at long range, which no camera or lidar does reliably.
+In exchange, its directions are coarse, a degree or more, so its cross-range error at a hundred metres is metres; its detections are sparse, a few hundred per scan at most; and its returns include reflections off the road, the guardrails and other cars, *ghosts* that appear where there is nothing.
+What it measures better than any other sensor is the range rate.
+
+## The velocity of the vehicle
+
+A static object's range rate is just the vehicle's own velocity projected onto the line of sight, with a minus sign.
+A radar that sees many static objects in many directions therefore measures its own velocity in one scan, with no integration and no map.
+
+<Statement {...ego} />
+
+<Proof>
+
+For a static target, $v_{\mathrm{target}} = 0$.
+The equations are linear in $v$, and two rows $u(\alpha_i)^\T$ with different azimuths are linearly independent in the plane, so $U$ has full column rank.
+The covariance is that of linear least squares.
+
+</Proof>
+
+The range rates of static detections, plotted against azimuth, lie on the cosine curve $-v_x \cos\alpha - v_y \sin\alpha$, and the velocity is the curve that fits them.
+Detections of moving cars do not lie on it, and least squares, which treats them as static, is pulled toward them.
+The remedy is to find the curve that most detections agree with, by RANSAC [](cite:fischler1981): fit the velocity to random pairs of detections, count how many others agree with each fit, keep the best, and refit by least squares on the detections that agree with it.
+This is the method of Kellner and colleagues for radar ego-motion [](cite:kellner2013), and the rejected detections are, as a by-product, the moving objects of the scan.
+
+```python
+{fusion/radar.py#doppler}
+```
+
+```python
+{/code/examples/perception.py#radar-scan}
+```
+
+<Doppler>
+
+One radar scan of a car driving at 14 m/s: the range rate of each detection against its azimuth, for static detections (grey) and the detections of a car overtaking and a car oncoming (orange), with the curve of the true velocity and the curves fitted by least squares and by RANSAC.
+
+</Doppler>
+
+In this scan, least squares misses the velocity by {stats.lsError} m/s, because a fifth of its detections are of moving cars.
+RANSAC misses it by {stats.ransacError} cm/s and rejects every moving detection.
+Over three hundred scans, the root-mean-square errors are {stats.lsRms} m/s for least squares and {stats.ransacRms} cm/s for RANSAC.
+
+The result is a velocity measurement at every radar scan, independent of the wheels, unaffected by wheel slip, and available in weather that blinds the other sensors.
+It measures the velocity of the radar, not of the rear axle, and a radar mounted at a corner of the car sees, in a turn, the lever-arm velocity $\omega \times \ell$ as well; with two radars, or a gyroscope, the yaw rate can be separated.
+RANSAC also fails when most of what the radar sees is moving, in dense traffic, and a fusion system needs to detect that case, for example by checking the fit against the wheel speed.
+
+# What each sensor is for
+
+The sensors of this part measure different things well, and the fusion architectures of the rest of the book follow from the differences.
+
+- An IMU measures the vehicle's motion over short times, at a high rate, independently of the world.
+- Wheels measure speed, up to a scale factor, while the tyres grip.
+- A satellite receiver measures position in a global frame, with errors that are invisible from a single epoch when the sky is obstructed.
+- A lidar measures the geometry of the surroundings to centimetres, at the cost of motion distortion within a sweep.
+- A camera measures directions precisely and recognises objects, but measures depth badly.
+- A radar measures range rate directly, in any weather, with coarse directions and frequent false detections.
+
+# Summary
+
+- A pinhole camera measures the direction of a point; its projection's derivative vanishes along the ray, so depth is unobservable from one view.
+- The Jacobian of the projection with respect to a right increment of the camera's pose is $D [-I \;\; p^\wedge]$, used by every reprojection-error method.
+- Stereo depth error grows as the square of the range and its bias as the cube, always overestimating; fusing in inverse depth avoids the bias.
+- A radar measures range, coarse azimuth and, directly, range rate; static detections' range rates are the projections of the vehicle's velocity.
+- RANSAC on the range rates of one scan gives the vehicle's velocity to centimetres per second, and identifies the moving detections, where least squares is pulled off by metres per second.
